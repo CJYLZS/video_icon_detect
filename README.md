@@ -80,6 +80,8 @@ video_icon_detect/
 
 `clip` / `clip-batch` 默认在主剪辑完成后，对输出目录中的同名主成片执行 JEV 候选封面扫描；扫描结果写入 `<stem>/cover_candidates/`，仅作为人工挑选素材。JEV 服务未启动时提示并跳过，不影响剪辑。可用 `--no-cover-candidates` 关闭；`--cover-fps`、`--jev-url`、`--jev-model` 可调整采样和服务。标题生成、网页 ChatGPT 封面美化及投稿仍须手动单独触发。人工从 `cover_candidates/` 选一张放到视频同级目录并命名为 `封面.jpg`，然后可用 `node scripts/pipeline.mjs` 执行组合流水线。扫描与发布细节见 [候选封面说明](docs/cover-candidates.md) 和 [发布流水线说明](docs/publishing.md)。
 
+标题命名由工作区技能 `bilibili-title-cover`（`.dsh/skills/bilibili-title-cover/SKILL.md`）负责，标题库与播放量资料在 `docs/titles/`、`docs/analytics/`，索引见 [文档索引](docs/README.md)。素材与定稿 `标题.txt` 不在本仓库，位于 `F:\video_edit\final_backup\<年.月>\<MMDD>\`；`node scripts/update_history.mjs` 用于把 B 站稿件管理里的真实标题回写进 `docs/titles/历史标题.md`。
+
 ### 1. 构造模板
 
 ```powershell
@@ -198,3 +200,6 @@ uv pip install pytest
 - `output/` — 检测结果、集锦、视频索引缓存 (gitignored)
 - `tools/` — 独立工具脚本
 - `tests/` — pytest 测试
+- `scripts/` — 手动触发的发布链路：`pipeline.mjs`（补封面 → 投稿）、`chatgpt_cover.mjs`、`bili_upload.mjs`、`update_history.mjs`（同步历史标题）
+- `docs/` — 说明与标题资料，索引见 [docs/README.md](docs/README.md)
+- `.dsh/skills/bilibili-title-cover/` — 标题命名技能（工作区技能，会话中名为 `bilibili-title-cover`）

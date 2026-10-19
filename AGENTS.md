@@ -67,6 +67,17 @@ video_icon_detect/
 ├── tests/                           # pytest test suite
 │   ├── conftest.py                  # sys.path setup
 │   └── test_cli_modes.py            # CLI mode flag tests (16 tests)
+├── scripts/                         # 发布/封面/标题同步（Node，手动触发）
+│   ├── pipeline.mjs                 # 补封面 -> 投稿 组合入口
+│   ├── chatgpt_cover.mjs            # ChatGPT 网页版美化封面
+│   ├── bili_upload.mjs              # B 站投稿（读同级 标题.txt，缺失即失败）
+│   └── update_history.mjs           # 拉取 B 站稿件管理，回写 docs/titles/历史标题.md
+├── docs/                            # 说明与标题资料（索引见 docs/README.md）
+│   ├── publishing.md                # 封面生成 + 投稿流水线
+│   ├── cover-candidates.md          # JEV 候选封面扫描
+│   ├── titles/                      # 标题库 / 反向标题库 / 历史标题
+│   └── analytics/                   # 播放量分析 + reports/
+├── .dsh/skills/bilibili-title-cover/SKILL.md   # 标题命名技能（工作区技能）
 └── template/                        # Template & classifier resources
     ├── knockdown_bin.png / knockdown_gray.png / knockdown_color.jpg
     ├── knockdown_meta.json
@@ -140,6 +151,16 @@ python main.py clip-batch --input-dir data/test/input --output-dir data/test/out
 - **OCR 引擎陷阱（不要回退）**：`detection.missile._get_ocr()` 是 `Global.use_det=False` 的**纯识别**引擎，只适合单行文本（倒数按钮/模式名/logo 单行 ROI）。多行文本块必须用 `autocut/summary._get_stats_engine()`（det+rec 完整管线），否则整图返回空。
 - 集锦导出的分段临时目录固定在 `output/tmp/kill_clips_*`（同盘 + 受限环境通常禁写平台 temp）。**不要用 `tempfile.mkdtemp`/`TemporaryDirectory`**：其 0o700 权限会让子进程 ffmpeg 打开目录内文件被拒（Permission denied）；用普通 `mkdir` + uuid 目录名，用完 `rmtree`。
 
+
+## 标题命名（B站标题）
+
+技能 `.dsh/skills/bilibili-title-cover/SKILL.md`（工作区技能，会话技能目录里名为 `bilibili-title-cover`）是标题规则的事实来源：创作原则、14 天查重、编号格式、事实核对边界都在技能正文里，**改规则改技能，不要在这里复制一份**。
+
+- 资料在 `docs/titles/`（`标题库.md` / `反向标题库.md` / `历史标题.md`）与 `docs/analytics/播放量分析.md`；索引见 `docs/README.md`。
+- 素材与定稿 `标题.txt` 在**工作区之外**的 `F:\video_edit\final_backup\<年.月>\<MMDD>\`，只读不复制（视频、清单、统计、标题同目录，是投稿源）。查重必须遍历该根目录所有日期目录的 `标题.txt`，不能只读 `历史标题.md`。
+- 标题生成是**手动触发**的，不接在 `clip` / `clip-batch` 里；投稿工具（`scripts/bili_upload.mjs`）把同级 `标题.txt` 当外部输入，缺失即失败。
+- `node scripts/update_history.mjs`（`--fix` 回写，写入前备份 `.bak`）从 B 站稿件管理拉取真实标题/状态，同步 `docs/titles/历史标题.md`；时间统一按北京时间 GMT+8。脚本从自身位置解析工作区根目录，须在 `scripts/` 下运行。
+- 核数抽帧用本仓自带 ffmpeg（`tools/ffmpeg-8.1.1-essentials_build/bin/`），不依赖系统 ffmpeg。
 
 ## classify-dir
 

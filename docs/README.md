@@ -1,0 +1,56 @@
+# 文档索引
+
+本仓库的文档分三块：视频检测/剪辑（见根目录 [README.md](../README.md)、[AGENTS.md](../AGENTS.md)）、标题命名、发布。
+
+## 标题
+
+配套技能：`bilibili-title-cover`（工作区技能，位于 `.dsh/skills/bilibili-title-cover/SKILL.md`）。
+技能正文是规则的事实来源，下列文档是它读取的资料。
+
+- [标题库](titles/标题库.md)：可用标题钩子与筛选规则、去重分层、黑名单
+- [反向标题库](titles/反向标题库.md)：否决表达、否决原因，以及仅因重复被撤回的候选
+- [历史标题](titles/历史标题.md)：已发布、定时与本地定稿记录（发布时间均为北京时间 GMT+8）
+
+## 播放量分析
+
+- [长期分析与规则](analytics/播放量分析.md)
+- [2026-10-12 播放量复核](analytics/reports/2026-10-12.md)
+- [2026-10-12 句式复核](analytics/reports/句式播放量复核_2026-10-12.md)
+
+不同日期快照的播放数不可混作同一天；播放量只用于找表达底稿，不能宣称某词必然带来高播放。
+
+## 发布与封面
+
+- [发布流水线说明](publishing.md)：ChatGPT 美化封面 + B 站投稿（`node scripts/pipeline.mjs`）
+- [候选封面说明](cover-candidates.md)：`clip` / `clip-batch` 的 JEV 候选扫描
+
+投稿工具把同级 `标题.txt` 当作**外部输入**（见 `scripts/bili_upload.mjs`），标题由上面的技能生成。
+
+## 素材根目录（不在本仓库内）
+
+视频素材、定稿 `标题.txt` 与投稿成片都留在素材盘，本仓库只存文档与脚本，避免与投稿源分叉：
+
+```
+F:\video_edit\final_backup\<年.月>\<MMDD>\
+    ├── <MMDD>.mp4            # 第一阶段成片（集锦）
+    ├── <MMDD>_bgm.mp4        # 第二阶段成片（投稿用）
+    ├── <MMDD>.json           # auto-cut 片段清单
+    ├── 战局统计.txt           # 结算界面提取
+    ├── 标题.txt              # 本地定稿标题
+    └── cover_candidates/     # JEV 候选封面
+```
+
+技能做 14 天查重时要遍历该根目录下**所有**日期目录的 `标题.txt`，不能只读 `docs/titles/历史标题.md`。
+
+## 历史标题同步
+
+`scripts/update_history.mjs`（Playwright，需本机 Edge 自动化 profile）比对 B 站稿件管理与 `docs/titles/历史标题.md`：
+
+```powershell
+node scripts/update_history.mjs           # 只检查（默认无头）
+node scripts/update_history.mjs --fix     # 回写，写入前备份 历史标题.md.bak
+node scripts/update_history.mjs --fix --debug
+node scripts/update_history.mjs --headed  # 首次登录 B 站用
+```
+
+脚本从自身位置解析工作区根目录，因此必须在 `scripts/` 下运行；`--wait-login 0` 可在未登录时立即退出而不等待 180 秒。

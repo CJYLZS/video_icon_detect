@@ -19,6 +19,13 @@ data/
 # Node dependencies
 node_modules/
 
+# DSH 技能目录：只忽略临时产物；.dsh/skills/ 必须入库（标题技能是标题规则的唯一事实来源）
+.dsh/tmp/
+.opencode/tmp/
+
+# 备份文件（update_history.mjs --fix 回写时生成 历史标题.md.bak）
+*.bak
+
 # Publishing local accounts/state
 cg_profiles.json
 cg_state.json
