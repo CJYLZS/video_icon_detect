@@ -204,6 +204,11 @@ def run_clip(
             print(f"      （导弹区间前 {missile_pad_before}s 后 {missile_pad_after}s）")
         if missile_prefix and plan.missile_event_count:
             print(f"      （导弹片段已复制到集锦开头，共 {plan.missile_event_count} 段）")
+        if plan.tail_trimmed_segments:
+            print(
+                f"      （与尾段重叠的 {plan.tail_trimmed_segments} 段已截到尾段起点，"
+                f"避免重复播放 {plan.tail_trimmed_sec:.2f}s）"
+            )
         if plan.clip_merged_count:
             print(f"      （集锦区间重叠合并了 {plan.clip_merged_count} 段）")
         elif plan.clip_count == (plan.icon_event_count + plan.missile_event_count):

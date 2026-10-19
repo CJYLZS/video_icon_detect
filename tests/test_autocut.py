@@ -383,6 +383,45 @@ class TestLoadManifest:
         assert info.tail_start_sec == pytest.approx(120.7)
         assert info.missile_span is None
 
+    def test_missile_pad_after_read_back(self, tmp_json_dir: Path):
+        """清单记录的导弹后延秒数必须回读：plan_autocut 的解析链以它优先。"""
+        data = {
+            "missile_pad_after_sec": 4.5,
+            "segments": [
+                {"type": "missile", "output": {"start_sec": 0.0, "end_sec": 19.0}},
+                {"type": "tail", "output": {"start_sec": 89.1, "end_sec": 109.1}},
+            ],
+        }
+        p = tmp_json_dir / "v.json"
+        p.write_text(json.dumps(data), encoding="utf-8")
+        info = load_manifest(tmp_json_dir / "v.mp4", p)
+        assert info.missile_pad_after_sec == pytest.approx(4.5)
+
+    def test_missile_pad_after_missing_is_none(self, tmp_json_dir: Path):
+        """老清单没有该字段 -> None（回退显式参数/常量），不能当成 0。"""
+        data = {
+            "segments": [
+                {"type": "missile", "output": {"start_sec": 0.0, "end_sec": 19.0}},
+                {"type": "tail", "output": {"start_sec": 89.1, "end_sec": 109.1}},
+            ]
+        }
+        p = tmp_json_dir / "v.json"
+        p.write_text(json.dumps(data), encoding="utf-8")
+        info = load_manifest(tmp_json_dir / "v.mp4", p)
+        assert info.missile_pad_after_sec is None
+        assert info.missile_span == (0.0, 19.0)
+
+    @pytest.mark.parametrize("bad", [0, -2.0, "abc", None, {}])
+    def test_missile_pad_after_invalid_ignored(self, tmp_json_dir: Path, bad):
+        """0/负数/非数值一律不采信：会让落地搜索窗口塌成 1s 预滚。"""
+        data = {
+            "missile_pad_after_sec": bad,
+            "segments": [{"type": "tail", "output": {"start_sec": 1.0, "end_sec": 21.0}}],
+        }
+        p = tmp_json_dir / "v.json"
+        p.write_text(json.dumps(data), encoding="utf-8")
+        assert load_manifest(tmp_json_dir / "v.mp4", p).missile_pad_after_sec is None
+
     def test_tail_uses_last_segment(self, tmp_json_dir: Path):
         data = {
             "segments": [
@@ -395,3 +434,65 @@ class TestLoadManifest:
         p.write_text(json.dumps(data), encoding="utf-8")
         info = load_manifest(tmp_json_dir / "v.mp4", p)
         assert info.tail_start_sec == pytest.approx(50.0)
+
+
+class TestMissileSuffixResolution:
+    """落地切镜搜索后缀解析链：清单记录值 > 显式参数 > constants.MISSILE_PAD_AFTER。
+
+    清单值只影响搜索窗口，这里把检测函数替换成记录参数的桩，只验证解析结果
+    （清单没回读该字段时 `--missile-pad-after` 改了值也不生效）。
+    """
+
+    def _suffix(self, monkeypatch, tmp_json_dir: Path, *, manifest_pad, param_pad):
+        from icon_detect.autocut import pipeline
+        from icon_detect.autocut.landing import AlignResult
+        from icon_detect.autocut.manifest import ManifestInfo, MediaInfo
+        from icon_detect.video.index import VideoPtsIndex
+
+        video = tmp_json_dir / "v.mp4"
+        video.write_bytes(b"stub")
+        seen: dict = {}
+
+        monkeypatch.setattr(
+            pipeline, "probe_media_info",
+            lambda p: MediaInfo(
+                width=1920, height=1080, fps=60.0,
+                duration_sec=100.0, has_audio=True, sample_rate=44100,
+            ),
+        )
+        monkeypatch.setattr(
+            pipeline, "load_manifest",
+            lambda v, j=None: ManifestInfo(
+                path=None, tail_start_sec=50.0, missile_span=(0.0, 20.0),
+                missile_pad_after_sec=manifest_pad,
+            ),
+        )
+        monkeypatch.setattr(
+            pipeline, "load_or_build_index",
+            lambda v: VideoPtsIndex(
+                frame_indices=tuple(range(6000)),
+                pts_sec=tuple(i / 60.0 for i in range(6000)),
+                duration_sec=100.0,
+            ),
+        )
+        monkeypatch.setattr(pipeline, "detect_countdown_cut", lambda *a, **k: None)
+
+        def _landing(_video, *, start_frame, end_frame, fps, suffix_sec, show_progress=True):
+            seen["suffix"] = suffix_sec
+            return AlignResult(frame_idx=end_frame, t_sec=end_frame / fps, method="suffix-end")
+
+        monkeypatch.setattr(pipeline, "detect_missile_landing", _landing)
+        pipeline.plan_autocut(video, bgm=None, missile_pad_after=param_pad, show_progress=False)
+        return seen["suffix"]
+
+    def test_manifest_wins_over_param(self, monkeypatch, tmp_json_dir: Path):
+        assert self._suffix(monkeypatch, tmp_json_dir, manifest_pad=8.0, param_pad=2.0) == 8.0
+
+    def test_param_used_when_manifest_lacks_field(self, monkeypatch, tmp_json_dir: Path):
+        assert self._suffix(monkeypatch, tmp_json_dir, manifest_pad=None, param_pad=2.0) == 2.0
+
+    def test_constant_used_when_both_absent(self, monkeypatch, tmp_json_dir: Path):
+        from icon_detect.constants import MISSILE_PAD_AFTER
+
+        got = self._suffix(monkeypatch, tmp_json_dir, manifest_pad=None, param_pad=None)
+        assert got == MISSILE_PAD_AFTER

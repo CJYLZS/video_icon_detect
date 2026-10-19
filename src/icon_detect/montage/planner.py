@@ -41,6 +41,8 @@ class ClipPlan:
     missile_kills_before: list[TimeRange] | None = None
     missile_kills: list[TimeRange] | None = None
     fixed_duration_normalized: int = 0
+    tail_trimmed_segments: int = 0  # 与尾段重叠、被截到尾段起点的正文段数（去重）
+    tail_trimmed_sec: float = 0.0  # 上述裁剪共去掉的重复播放秒数
 
     @property
     def hit_count(self) -> int:
@@ -203,6 +205,32 @@ def append_video_tail(
     return [*clips, tail]
 
 
+def trim_ranges_overlapping_tail(
+    ranges: list[LabeledTimeRange],
+    video_duration: float,
+    *,
+    tail_sec: float = TAIL_APPEND_SEC,
+) -> list[LabeledTimeRange]:
+    """把越过尾段起点的区间截到尾段起点；整段落在尾段内的直接去掉。
+
+    尾段 = 源视频最后 tail_sec 秒（append_video_tail 唯一承载）。前面的区间若越过了
+    尾段起点，同一段源画面会先在前段以倍速播一次、又在尾段以原速重播一遍
+    （导弹区间盖住片尾时最明显：前段刚播完导弹，画面又倒回去重放同样的秒数）。
+    裁剪不丢画面——被裁掉的部分正好由尾段覆盖。
+    """
+    if video_duration <= 0 or tail_sec <= 0:
+        return list(ranges)
+    tail_start = max(0.0, video_duration - tail_sec)
+    out: list[LabeledTimeRange] = []
+    for r in ranges:
+        if r.start_sec >= tail_start:
+            continue  # 完全落在尾段内：尾段已覆盖，去重
+        end = min(r.end_sec, tail_start)
+        if end > r.start_sec:
+            out.append(LabeledTimeRange(start_sec=r.start_sec, end_sec=end, type=r.type))
+    return out
+
+
 def merge_overlapping_clip_ranges(ranges: list[LabeledTimeRange]) -> list[LabeledTimeRange]:
     if not ranges:
         return []
@@ -287,11 +315,19 @@ def build_clip_plan(
         ]
 
     all_clips_before = sorted(kd_clips + m_clips, key=lambda r: r.start_sec)
-    clips = append_video_tail(
-        merge_overlapping_clip_ranges(all_clips_before),
-        index.duration_sec,
+    body = merge_overlapping_clip_ranges(all_clips_before)
+    # 去重：正文区间不得越过尾段起点，否则同一段源画面在前段（倍速）与
+    # 尾段（原速）各播一次——典型现象是前段刚播完，画面前后倒回重播。
+    tail_start = max(0.0, index.duration_sec - TAIL_APPEND_SEC)
+    tail_trimmed_count = sum(1 for r in body if r.end_sec > tail_start)
+    trimmed_body = trim_ranges_overlapping_tail(body, index.duration_sec)
+    tail_trimmed_sec = sum(r.duration_sec for r in body) - sum(
+        r.duration_sec for r in trimmed_body
     )
+    clips = append_video_tail(trimmed_body, index.duration_sec)
     if missile_prefix and m_clips:
+        # 前置的导弹副本保持完整区间（不参与上面的裁剪）：auto-cut 用清单首段的
+        # 导弹区间（manifest.missile_span）定位落地切镜，截断会让 BGM 对齐失效。
         clips = sorted(m_clips, key=lambda r: r.start_sec) + clips
     return ClipPlan(
         hit_frames=sorted(hit_frames),
@@ -303,6 +339,8 @@ def build_clip_plan(
         missile_kills_before=m_kills_before if missile_frames else None,
         missile_kills=m_kills if missile_frames else None,
         fixed_duration_normalized=normalized,
+        tail_trimmed_segments=tail_trimmed_count,
+        tail_trimmed_sec=tail_trimmed_sec,
     )
 
 
@@ -323,6 +361,8 @@ def save_ranges_json(path: Path, plan: ClipPlan, *, merge_gap: float) -> None:
             "merged_by_merge_gap": plan.kill_merged_count,
             "merged_by_overlap": plan.clip_merged_count,
             "fixed_duration_normalized": plan.fixed_duration_normalized,
+            "tail_overlap_trimmed_segments": plan.tail_trimmed_segments,
+            "tail_overlap_trimmed_sec": round(plan.tail_trimmed_sec, 3),
             "merge_gap_sec": merge_gap,
             "note": "icon_events 为 UI 图标连续时段，间隔<merge_gap 的相邻段会合并，不等于真实击倒次数",
             "knockdown_events": plan.icon_event_count,

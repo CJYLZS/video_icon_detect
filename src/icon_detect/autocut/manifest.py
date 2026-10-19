@@ -120,4 +120,22 @@ def load_manifest(video_path: Path, json_path: Path | None = None) -> ManifestIn
             if s is not None and e is not None and float(e) > float(s):
                 missile_span = (float(s), float(e))
 
-    return ManifestInfo(path=json_path, tail_start_sec=tail_start, missile_span=missile_span)
+    # 落地切镜搜索后缀：save_clip_manifest 仅在 --missile 开启时写入。
+    # 老清单没有该字段、或值非法/非正（会让搜索窗口塌成 1s 预滚）时一律留空，
+    # 交给 plan_autocut 回退到显式参数 -> constants.MISSILE_PAD_AFTER。
+    pad_after: float | None = None
+    raw_pad = data.get("missile_pad_after_sec")
+    if raw_pad is not None:
+        try:
+            value = float(raw_pad)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value > 0:
+            pad_after = value
+
+    return ManifestInfo(
+        path=json_path,
+        tail_start_sec=tail_start,
+        missile_span=missile_span,
+        missile_pad_after_sec=pad_after,
+    )

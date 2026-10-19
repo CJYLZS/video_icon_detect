@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,23 @@ def _touch(p: Path) -> Path:
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_bytes(b"")
     return p
+
+
+def _fake_index(duration_sec: float, fps: float = 60.0):
+    """构造确定性 PTS 索引（不依赖 ffprobe / 不读真实视频）。"""
+    from icon_detect.video.index import VideoPtsIndex
+
+    n = max(1, int(duration_sec * fps))
+    return VideoPtsIndex(
+        frame_indices=tuple(range(n)),
+        pts_sec=tuple(i / fps for i in range(n)),
+        duration_sec=float(duration_sec),
+    )
+
+
+def _hit_frames(start_sec: int, end_sec: int, fps: float = 60.0) -> list[int]:
+    """[start_sec, end_sec) 内每秒一帧的命中帧号（够用且可控）。"""
+    return [t * int(fps) for t in range(start_sec, end_sec)]
 
 
 class TestBuildVideoOutput:
@@ -348,3 +366,143 @@ class TestFormatStats:
 
         txt = format_stats({"mode": None, "result": None, "rows": [("积分", "1")]})
         assert txt.splitlines() == ["积分: 1"]
+
+
+class TestTrimRangesOverlappingTail:
+    """尾段去重纯函数：越界截断、整段落在尾段内则去掉。"""
+
+    def test_partial_and_full_overlap(self) -> None:
+        from icon_detect.montage.planner import LabeledTimeRange, trim_ranges_overlapping_tail
+
+        ranges = [
+            LabeledTimeRange(10.0, 12.0, "knockdown"),  # 不越界：原样保留
+            LabeledTimeRange(78.0, 90.0, "missile"),    # 越过尾段起点 80：截到 80
+            LabeledTimeRange(85.0, 88.0, "knockdown"),  # 整段在尾段内：去掉
+            LabeledTimeRange(90.0, 95.0, "mixed"),      # 起点已在尾段内：去掉
+            LabeledTimeRange(95.0, 120.0, "tail"),      # 与尾段相同：由尾段承载
+        ]
+        out = trim_ranges_overlapping_tail(ranges, 100.0, tail_sec=20.0)
+        assert [(r.start_sec, r.end_sec, r.type) for r in out] == [
+            (10.0, 12.0, "knockdown"),
+            (78.0, 80.0, "missile"),
+        ]
+
+    def test_type_is_preserved_on_trimmed_range(self) -> None:
+        from icon_detect.montage.planner import LabeledTimeRange, trim_ranges_overlapping_tail
+
+        out = trim_ranges_overlapping_tail(
+            [LabeledTimeRange(50.0, 95.0, "mixed")], 100.0, tail_sec=20.0
+        )
+        assert out == [LabeledTimeRange(50.0, 80.0, "mixed")]
+
+    def test_no_tail_is_noop(self) -> None:
+        from icon_detect.montage.planner import LabeledTimeRange, trim_ranges_overlapping_tail
+
+        ranges = [LabeledTimeRange(90.0, 95.0, "knockdown")]
+        assert trim_ranges_overlapping_tail(ranges, 100.0, tail_sec=0.0) == ranges
+        assert trim_ranges_overlapping_tail(ranges, 0.0, tail_sec=20.0) == ranges
+
+
+class TestTailOverlapDedup:
+    """导弹/击杀区间盖住片尾 20s 时，正文不得与尾段重复播放（画面倒回重播）。"""
+
+    FPS = 60.0
+    DUR = 300.0
+    TAIL_START = DUR - 20.0  # 280.0
+
+    def _plan(self, **kw):
+        from icon_detect.montage.planner import build_clip_plan
+
+        hit_frames = kw.pop("hit_frames", [])
+        return build_clip_plan(hit_frames, _fake_index(self.DUR, self.FPS), **kw)
+
+    def test_missile_covering_tail_is_trimmed_but_prefix_kept(self) -> None:
+        plan = self._plan(
+            missile_frames=_hit_frames(285, 296, self.FPS),
+            missile_pad_before=7.0,
+            missile_pad_after=4.0,
+        )
+        assert [c.type for c in plan.clips] == ["missile", "missile", "tail"]
+
+        prefix = plan.clips[0]
+        # 开头副本保持完整：auto-cut 用清单首段区间找导弹落地切镜
+        assert prefix.start_sec == 278.0
+        assert prefix.end_sec == 299.0
+
+        body = plan.clips[1]
+        assert body.end_sec == self.TAIL_START  # 截到尾段起点，不再倒回重播
+        assert body.start_sec == 278.0
+
+        tail = plan.clips[2]
+        assert (tail.start_sec, tail.end_sec) == (self.TAIL_START, self.DUR)
+
+        assert plan.tail_trimmed_segments == 1
+        assert plan.tail_trimmed_sec == 19.0
+
+    def test_no_overlap_keeps_original_segments(self) -> None:
+        """不重叠时规划结果与修复前完全一致（导弹开头副本 + 原位片段 + 尾段）。"""
+        plan = self._plan(
+            missile_frames=_hit_frames(200, 211, self.FPS),
+            missile_pad_before=7.0,
+            missile_pad_after=4.0,
+        )
+        assert [c.type for c in plan.clips] == ["missile", "missile", "tail"]
+        assert plan.clips[0] == plan.clips[1]  # 开头副本与原位片段区间相同
+        assert plan.clips[2].start_sec == self.DUR - 20.0
+        assert plan.tail_trimmed_segments == 0
+        assert plan.tail_trimmed_sec == 0.0
+
+    def test_knockdown_crossing_tail_start_is_trimmed(self) -> None:
+        plan = self._plan(
+            hit_frames=[_hit_frames(281, 282, self.FPS)[0]],
+            fixed_duration_frames=0,
+            pad_before=2.0,
+            pad_after=0.5,
+        )
+        body = [c for c in plan.clips if c.type != "tail"]
+        assert len(body) == 1
+        assert (body[0].start_sec, body[0].end_sec) == (279.0, self.TAIL_START)
+        assert plan.tail_trimmed_segments == 1
+        assert plan.tail_trimmed_sec == 1.5
+        assert plan.clips[-1].type == "tail"
+
+    def test_knockdown_inside_tail_is_dropped(self) -> None:
+        """整段落在尾段内的正文段直接去掉：画面仍由尾段承载，不丢内容。"""
+        plan = self._plan(
+            hit_frames=[_hit_frames(290, 291, self.FPS)[0]],
+            fixed_duration_frames=0,
+            pad_before=2.0,
+            pad_after=0.5,
+        )
+        assert [c.type for c in plan.clips] == ["tail"]
+        assert plan.tail_trimmed_segments == 1
+
+    def test_manifest_stays_contiguous_and_keeps_prefix_span(self, tmp_root: Path) -> None:
+        """auto-cut 的分切点=尾段输出起点；首段导弹区间仍为完整区间。"""
+        from icon_detect.autocut.manifest import load_manifest
+        from icon_detect.montage.planner import build_clip_plan, save_clip_manifest
+
+        index = _fake_index(self.DUR, self.FPS)
+        plan = build_clip_plan(
+            [],
+            index,
+            missile_frames=_hit_frames(285, 296, self.FPS),
+            missile_pad_before=7.0,
+            missile_pad_after=4.0,
+        )
+        video = tmp_root / "overlap.mp4"
+        manifest = tmp_root / "overlap.json"
+        save_clip_manifest(
+            manifest, plan.clips, index,
+            source_fps=self.FPS, source_video=video, missile_pad_after=4.0,
+        )
+
+        info = load_manifest(video, manifest)
+        assert info.missile_span == pytest.approx((0.0, 21.0), abs=0.05)
+        assert info.tail_start_sec == pytest.approx(23.0, abs=0.05)
+
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        prev_end = 0.0
+        for seg in data["segments"]:
+            assert seg["output"]["start_sec"] == pytest.approx(prev_end, abs=1e-6)
+            prev_end = seg["output"]["end_sec"]
