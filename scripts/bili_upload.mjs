@@ -610,6 +610,29 @@ async function setInputFilesViaCDP(page, selector, files) {
   }
 }
 
+// 上传区真正的输入框（buploader 那两个 visible input 是微前端干扰项）
+const VIDEO_INPUT_SEL = '.bcc-upload-wrapper input[type=file]';
+const TASK_SEL = '.task-status, .task-list-content';
+
+// 上传任务是否已经建起来。B 站真正处理完 change 后会立刻渲染任务行（"xxx 上传中... 1 等待上传"），
+// 标题/封面表单随任务一起出现；没建任务时这里应该是空的。
+async function uploadTaskStarted(page) {
+  return page.evaluate((sel) => {
+    const txt = (el) => (el.innerText || '').replace(/\s+/g, ' ').trim();
+    return [...document.querySelectorAll(sel)].map(txt).some(Boolean);
+  }, TASK_SEL).catch(() => false);
+}
+
+async function uploadPageState(page) {
+  return page.evaluate((sel) => ({
+    url: location.href, title: document.title,
+    task: [...document.querySelectorAll('.task-status, .task-list-content')].map((el) => (el.innerText || '').replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 3),
+    inputs: [...document.querySelectorAll('input')].map((el) => ({ placeholder: el.placeholder, type: el.type, visible: !!(el.offsetWidth || el.offsetHeight), disabled: el.disabled })).slice(0, 30),
+    inputFiles: [...(document.querySelector(sel)?.files || [])].map((f) => f.name),
+    alerts: [...document.querySelectorAll('[role=alert], .upload-error, .error-msg')].map((el) => (el.innerText || '').trim()).filter(Boolean).slice(0, 10),
+  }), VIDEO_INPUT_SEL).catch(() => null);
+}
+
 async function gotoUploadPage(context, { fresh = false, newTab = false } = {}) {
   log(`[2/11] 打开投稿页`);
   let page = newTab ? null : context.pages().find((p) => p.url().includes('/platform/upload/video'));
@@ -661,26 +684,51 @@ async function setVideoFile(page, videoPath, { expectEmpty = false } = {}) {
 
   const sizeMB = (statSync(videoPath).size / 1048576).toFixed(0);
   log(`[3/11] 注入视频: ${path.basename(videoPath)} (${sizeMB} MB)`);
-  // 真正被监听的是 .bcc-upload-wrapper 下的隐藏 input
-  await setInputFilesViaCDP(page, '.bcc-upload-wrapper input[type=file]', [videoPath]);
-  log('      已注入，等待表单渲染…');
-  // 注入超大视频会触发表单重建，标题字段可能延迟出现或 placeholder 有版本差异。
-  // 轮询可见且可编辑的标题输入框；超时则输出当前页面状态便于定位，而非单 selector 黑盒超时。
+
+  // 注入 + 竞态自愈：DOM.setFileInputFiles 会立刻派发 change，但页面那侧的上传 SDK 若还没 init，
+  // 这次 change 会在 handler 里抛错并被吞掉（实测 "Cannot read properties of null (reading 'uploader')"
+  // 和 "Cannot read properties of undefined (reading 'catch')"）—— 文件留在 input.files 里，
+  // 任务行和表单却永远不出现，旧逻辑只能干等 180s 超时。文件已经挂在 input 上，
+  // 等 SDK 就绪后补发一次 change 就能正常起任务，所以这里轮询确认 + 补发，而不是单发 + 死等。
+  const pageErrors = [];
+  const onPageError = (e) => pageErrors.push(String(e.message || e).slice(0, 160));
+  page.on('pageerror', onPageError);
   const titleSelector = 'input[placeholder="请输入稿件标题"]';
   try {
+    const MAX_ATTEMPTS = 6;
+    let started = false;
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS && !started; attempt++) {
+      if (attempt === 1) {
+        await setInputFilesViaCDP(page, VIDEO_INPUT_SEL, [videoPath]);
+      } else {
+        log(`      还没起上传任务，补发 change 重试（第 ${attempt - 1} 次）…`);
+        await page.evaluate((sel) => {
+          document.querySelector(sel)?.dispatchEvent(new Event('change', { bubbles: true }));
+        }, VIDEO_INPUT_SEL).catch(() => {});
+      }
+      const deadline = Date.now() + (attempt === 1 ? 12000 : 8000);
+      while (Date.now() < deadline) {
+        if (await uploadTaskStarted(page)) { started = true; break; }
+        await sleep(400);
+      }
+    }
+    if (!started) throw new Error('注入视频后上传任务始终没建立（change 补发 5 次仍无任务行）');
+    log('      上传任务已建立 ✓，等待表单渲染…');
+    // 注入超大视频会触发表单重建，标题字段可能延迟出现或 placeholder 有版本差异。
+    // 轮询可见且可编辑的标题输入框；超时则输出当前页面状态便于定位，而非单 selector 黑盒超时。
     await page.waitForFunction((selector) => {
       const el = document.querySelector(selector);
       if (!el) return false;
       const r = el.getBoundingClientRect();
       return r.width > 0 && r.height > 0 && !el.disabled;
-    }, titleSelector, { timeout: 180000 });
+    }, titleSelector, { timeout: 120000 });
   } catch (e) {
-    const state = await page.evaluate(() => ({
-      url: location.href, title: document.title,
-      inputs: [...document.querySelectorAll('input')].map((el) => ({ placeholder: el.placeholder, type: el.type, visible: !!(el.offsetWidth || el.offsetHeight), disabled: el.disabled })).slice(0, 30),
-      alerts: [...document.querySelectorAll('[role=alert], .upload-error, .error-msg')].map((el) => (el.innerText || '').trim()).filter(Boolean).slice(0, 10),
-    })).catch(() => null);
-    throw new Error(`注入视频后投稿表单未就绪（${JSON.stringify(state)}）；原始错误: ${e.message}`);
+    const state = await uploadPageState(page);
+    throw new Error(`注入视频后投稿表单未就绪（${JSON.stringify(state)}）`
+      + (pageErrors.length ? `；页面异常: ${pageErrors.slice(-2).join(' / ')}` : '')
+      + `；原始错误: ${e.message}`);
+  } finally {
+    page.removeListener('pageerror', onPageError);
   }
   log('      表单已渲染 ✓');
   await sleep(2000);

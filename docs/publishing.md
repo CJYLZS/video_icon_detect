@@ -75,3 +75,16 @@ node scripts/pipeline.mjs --root "F:\video_edit\final_backup\2026.10" --dirs 101
 - `--time 19:00`：设置定时发布时间。
 
 流水线会查询 B 站已有稿件，默认跳过已占用的发布日期；查询失败时会停止投稿阶段，避免重复投稿。
+
+## 排错：注入视频后投稿表单一直不渲染
+
+`DOM.setFileInputFiles` 注入后会立刻派发 `change`，但 B 站页面那侧的上传 SDK 若还没 init，
+这次 `change` 会在 handler 里抛错并被静默吞掉（实测 `Cannot read properties of null (reading 'uploader')`
+与 `Cannot read properties of undefined (reading 'catch')`）：文件确实挂在 `input.files` 上，
+但既不建上传任务、也不发任何上传请求，标题/封面表单永远不出现，看起来就像「视频没注入成功」。
+
+`setVideoFile` 现在不再单发一次然后死等 180 秒，而是「注入 → 轮询上传任务行 → 没出现就补发 change」
+（最多 5 次、每次 8 秒）：SDK 就绪后补发的 `change` 能正常建任务。真的起不来才报错，
+并把页面异常（`pageerror`）一起写进错误信息，便于判断是竞态还是页面真的坏了。
+
+遇到这个错时不需要刷新或换 profile，重跑同一条命令即可——已投稿的目录有 `.bili_uploaded.json`，会被跳过。
