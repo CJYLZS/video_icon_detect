@@ -62,6 +62,7 @@ video_icon_detect/
 │       └── preview.py               # ROI preview export (cropped + binarized debug images)
 ├── tools/                           # Standalone utility scripts (add src/ to sys.path)
 │   ├── classify_dir.py
+│   ├── cover_review.py              # 封面候选总览拼图/入围放大/安全保存（入选源）
 │   ├── profile_infer.py
 │   └── visualize_thresholds.py
 ├── tests/                           # pytest test suite
@@ -71,7 +72,12 @@ video_icon_detect/
 │   ├── pipeline.mjs                 # 补封面 -> 投稿 组合入口
 │   ├── chatgpt_cover.mjs            # ChatGPT 网页版美化封面
 │   ├── bili_upload.mjs              # B 站投稿（读同级 标题.txt，缺失即失败）
-│   └── update_history.mjs           # 拉取 B 站稿件管理，回写 docs/titles/历史标题.md
+│   ├── update_history.mjs           # 拉取 B 站稿件管理，回写 docs/titles/历史标题.md
+│   └── stats/                       # 播放量取数与分析
+│       ├── fetch_stats.mjs          # Edge/CDP 拉全部稿件统计 -> stats_snapshot*.json
+│       ├── fetch_stats_cookie.mjs   # 受限环境降级通道（解 profile cookie 直连接口）
+│       ├── dump_cookie_key.py       # 解 Local State 的 DPAPI 密钥（配合上一个）
+│       └── analyze_stats.py         # 分期/成熟度/闸门/档位/题材族报表（快照与基准日参数化）
 ├── docs/                            # 说明与标题资料（索引见 docs/README.md）
 │   ├── publishing.md                # 封面生成 + 投稿流水线
 │   ├── cover-candidates.md          # JEV 候选封面扫描
@@ -152,6 +158,14 @@ python main.py clip-batch --input-dir data/test/input --output-dir data/test/out
 - 集锦导出的分段临时目录固定在 `output/tmp/kill_clips_*`（同盘 + 受限环境通常禁写平台 temp）。**不要用 `tempfile.mkdtemp`/`TemporaryDirectory`**：其 0o700 权限会让子进程 ffmpeg 打开目录内文件被拒（Permission denied）；用普通 `mkdir` + uuid 目录名，用完 `rmtree`。
 
 
+## 封面选取（手动触发）
+
+工作区技能 `.dsh/skills/bilibili-cover-select/SKILL.md`（`bilibili-cover-select`）是选图规则的事实来源，不要在这里复制规则。工具 `tools/cover_review.py` 提供 `overview`（全部候选拼图＋前七日原封面，突出前两天）、`shortlist`（指定排名放大）、`select`（JPEG 原字节复制＋SHA256，拒绝覆盖任何已有原封面）。完整命令与产物见 `docs/cover-selection.md`。
+
+- 仅手动触发，不接 `clip` / `clip-batch`；不自动 JEV 二筛、美化或投稿。
+- 拼图和索引默认在 `.dsh/tmp/cover_review/` 的唯一 run 目录；素材盘只新增经选定的同级 `封面.jpg`，不改变候选或既有封面。
+- 测试：`python -m pytest tests/test_cover_review.py -q -p no:cacheprovider`。
+
 ## 标题命名（B站标题）
 
 技能 `.dsh/skills/bilibili-title-cover/SKILL.md`（工作区技能，会话技能目录里名为 `bilibili-title-cover`）是标题规则的事实来源：创作原则、14 天查重、编号格式、事实核对边界都在技能正文里，**改规则改技能，不要在这里复制一份**。
@@ -184,7 +198,7 @@ python tools/classify_dir.py data/test -o output/roi_results --save-roi
 
 ## Development
 
-- **Tests**: `pytest tests/ -q -p no:cacheprovider` (97 tests: 16 CLI mode + 37 auto-cut (cut-button/filter-graph/recipe/manifest/suffix-resolution) + 37 main-pipeline layout/recipe-cache/stats-parser/map-correction/tail-overlap-dedup + 7 cover-candidate tests; the cache plugin is blocked by the file sandbox).
+- **Tests**: `pytest tests/ -q -p no:cacheprovider` (150 tests: 16 CLI mode + 37 auto-cut (cut-button/filter-graph/recipe/manifest/suffix-resolution) + 37 main-pipeline layout/recipe-cache/stats-parser/map-correction/tail-overlap-dedup + 7 cover-candidate + 53 cover-review; the cache plugin is blocked by the file sandbox).
 - **Dependencies**: managed via `uv pip install`. `requirements.txt` lists 6 packages (opencv-python, numpy, torch, rapidocr, onnxruntime, pytest).
 - GPU (CUDA) is optional; PyTorch falls back to CPU.
 - Template files live in `template/` and are required for detection. `template/icon_classifier.pt` is optional but required for the default classifier-only mode.

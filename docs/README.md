@@ -13,9 +13,13 @@
 
 ## 播放量分析
 
-- [长期分析与规则](analytics/播放量分析.md)
+- [长期分析与规则](analytics/播放量分析.md)：第 11 节（2026-10-31）为当前口径
+- [2026-10-31 播放量复核](analytics/reports/2026-10-31.md)
+- [2026-10-23 播放量复核](analytics/reports/2026-10-23.md)
 - [2026-10-12 播放量复核](analytics/reports/2026-10-12.md)
 - [2026-10-12 句式复核](analytics/reports/句式播放量复核_2026-10-12.md)
+
+取数与分析脚本：`scripts/stats/fetch_stats.mjs`（Edge/CDP，受限环境用 `fetch_stats_cookie.mjs` + `dump_cookie_key.py` 降级）→ 工作区根目录的 `stats_snapshot*.json`；分析用 `python scripts/stats/analyze_stats.py --cur <快照> --prev <基线>`。快照不默认入库。
 
 不同日期快照的播放数不可混作同一天；播放量只用于找表达底稿，不能宣称某词必然带来高播放。
 
@@ -23,6 +27,7 @@
 
 - [发布流水线说明](publishing.md)：ChatGPT 美化封面 + B 站投稿（`node scripts/pipeline.mjs`）
 - [候选封面说明](cover-candidates.md)：`clip` / `clip-batch` 的 JEV 候选扫描
+- [封面选取工具与用法](cover-selection.md)：`bilibili-cover-select` 技能配套的总览拼图、前两天对照、入围放大与安全保存原图（`tools/cover_review.py`）
 
 投稿工具把同级 `标题.txt` 当作**外部输入**（见 `scripts/bili_upload.mjs`），标题由上面的技能生成。
 
