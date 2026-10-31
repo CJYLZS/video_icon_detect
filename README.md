@@ -82,6 +82,8 @@ video_icon_detect/
 
 标题命名由工作区技能 `bilibili-title-cover`（`.dsh/skills/bilibili-title-cover/SKILL.md`）负责，标题库与播放量资料在 `docs/titles/`、`docs/analytics/`，索引见 [文档索引](docs/README.md)。素材与定稿 `标题.txt` 不在本仓库，位于 `F:\video_edit\final_backup\<年.月>\<MMDD>\`；`node scripts/update_history.mjs` 用于把 B 站稿件管理里的真实标题回写进 `docs/titles/历史标题.md`。
 
+封面选取由独立工作区技能 `bilibili-cover-select` 负责：全部候选拼图 → 前两天原封面对照 → 入围放大 → 保存原始 `封面.jpg` 供审查。配套 `tools/cover_review.py` 提供 `overview` / `shortlist` / `select`，不以 JEV 概率替代视觉判断，不覆盖已有封面、不自动投稿；命令与参数见 [封面选取工具与用法](docs/cover-selection.md)。
+
 ### 1. 构造模板
 
 ```powershell

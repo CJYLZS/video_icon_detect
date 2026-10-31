@@ -35,6 +35,8 @@ cover_001_p0.8670_11.100s.jpg
 
 ## 手动后续步骤
 
+候选很多时使用工作区技能 `bilibili-cover-select` 与 `tools/cover_review.py`：全部候选分页拼图、前七天原封面对照（重点前两天）、入围放大，最后安全复制原图。完整用法见 [封面选取说明](cover-selection.md)。这是独立手动步骤，不改变本扫描器或候选缓存。
+
 这里只生成候选素材，不自动选定最终封面，也不在 clip 中触发 ChatGPT 或投稿。人工从 `cover_candidates/` 选一张复制到视频同级目录并命名为 `封面.jpg` 后，可使用仓库内 `scripts/pipeline.mjs` 继续执行「封面美化（可选）→ B 站投稿」。具体参数见 [发布流水线说明](publishing.md)。账号配置、浏览器 profile、运行状态和视频素材不迁移入 Git。
 
 ## 实跑：2026.10 的 1018–1024
