@@ -23,6 +23,10 @@ node_modules/
 .dsh/tmp/
 .opencode/tmp/
 
+# DSH 沙箱权限诊断产物（diagnose-windows-sandbox-acl 的备份与报告，一次性）
+.dsh/acl-repair/
+.dsh/acl_probe.txt
+
 # 备份文件（update_history.mjs --fix 回写时生成 历史标题.md.bak）
 *.bak
 
@@ -44,6 +48,9 @@ cmd.txt
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# 播放量快照（不默认入库，与 analytics 仓库口径一致）
+stats_snapshot*.json
 
 # 项目产物（README：output 为检测结果）
 output/
@@ -70,5 +77,6 @@ datasets/
 *.onnx
 *.weights
 
-# 捆绑工具（体积大，不入库）
-tools/
+# 捆绑工具（体积大，不入库）；封面复核脚本作为源码入库
+tools/*
+!tools/cover_review.py
