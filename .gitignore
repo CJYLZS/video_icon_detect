@@ -26,6 +26,10 @@ node_modules/
 # DSH 沙箱权限诊断产物（diagnose-windows-sandbox-acl 的备份与报告，一次性）
 .dsh/acl-repair/
 .dsh/acl_probe.txt
+acl-repair/
+
+# DSH 内置浏览器 profile（会话级，不入库）
+.dsh/browser/
 
 # 备份文件（update_history.mjs --fix 回写时生成 历史标题.md.bak）
 *.bak

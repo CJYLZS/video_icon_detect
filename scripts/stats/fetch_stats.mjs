@@ -5,7 +5,7 @@
  * 与 update_history.mjs 共用会话与取数方式（CDP 附加 → 页内重放 /x/web/archives），
  * 区别只在于本脚本保留 stat.* 字段并且**不写** 历史标题.md。
  *
- * 用途：给 标题库.md 的条目做「实测播放」归因（哪条短句对应多少播放）。
+ * 用途：给历史标题做「实测播放」归因（哪条短句对应多少播放），也是标题语料池的数据源。
  *
  * 用法：
  *   node scripts/stats/fetch_stats.mjs   # 默认无头，快照写到工作区根目录 stats_snapshot.json

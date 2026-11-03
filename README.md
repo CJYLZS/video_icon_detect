@@ -80,7 +80,7 @@ video_icon_detect/
 
 `clip` / `clip-batch` 默认在主剪辑完成后，对输出目录中的同名主成片执行 JEV 候选封面扫描；扫描结果写入 `<stem>/cover_candidates/`，仅作为人工挑选素材。JEV 服务未启动时提示并跳过，不影响剪辑。可用 `--no-cover-candidates` 关闭；`--cover-fps`、`--jev-url`、`--jev-model` 可调整采样和服务。标题生成、网页 ChatGPT 封面美化及投稿仍须手动单独触发。人工从 `cover_candidates/` 选一张放到视频同级目录并命名为 `封面.jpg`，然后可用 `node scripts/pipeline.mjs` 执行组合流水线。扫描与发布细节见 [候选封面说明](docs/cover-candidates.md) 和 [发布流水线说明](docs/publishing.md)。
 
-标题命名由工作区技能 `bilibili-title-cover`（`.dsh/skills/bilibili-title-cover/SKILL.md`）负责，标题库与播放量资料在 `docs/titles/`、`docs/analytics/`，索引见 [文档索引](docs/README.md)。素材与定稿 `标题.txt` 不在本仓库，位于 `F:\video_edit\final_backup\<年.月>\<MMDD>\`；`node scripts/update_history.mjs` 用于把 B 站稿件管理里的真实标题回写进 `docs/titles/历史标题.md`。
+标题命名由工作区技能 `bilibili-title-cover`（`.dsh/skills/bilibili-title-cover/SKILL.md`）负责，标题类型、禁用表达与播放量资料在 `docs/titles/`、`docs/analytics/`，索引见 [文档索引](docs/README.md)。素材与定稿 `标题.txt` 不在本仓库，位于 `F:\video_edit\final_backup\<年.月>\<MMDD>\`；`node scripts/update_history.mjs` 用于把 B 站稿件管理里的真实标题回写进 `docs/titles/历史标题.md`。
 
 封面选取由独立工作区技能 `bilibili-cover-select` 负责：全部候选拼图 → 前两天原封面对照 → 入围放大 → 保存原始 `封面.jpg` 供审查。配套 `tools/cover_review.py` 提供 `overview` / `shortlist` / `select`，不以 JEV 概率替代视觉判断，不覆盖已有封面、不自动投稿；命令与参数见 [封面选取工具与用法](docs/cover-selection.md)。
 

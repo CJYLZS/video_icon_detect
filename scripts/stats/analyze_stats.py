@@ -33,46 +33,6 @@ PERIODS = [
     ('D4 10月中', '2026-10-12', '2026-12-31'),
 ]
 
-# 标题库条目（2026-10-23 版）→ 实测归因。只收库内文本（归一化后），变体一律记"库外"。
-ENTRY_MAP = [
-    ('这不比你玩的吃鸡燃', '2', 'A1-1'),
-    ('吃鸡里藏了个战地', '4', 'A1-1'),
-    ('不用跑图舔包', '5', 'A1-1'),
-    ('没有决赛圈', '8', 'A1-1'),
-    ('全程都是决赛圈', '8', 'A1-1'),
-    ('半局时间都在跑图', '9', 'A1-1'),
-    ('手机上居然能玩到战地的感觉', '12', 'A1-2'),
-    ('不用买断', '13', 'A1-2'),
-    ('三角洲的全面战场', '14', 'A1-2'),
-    ('手机上也能体验端游大战场', '15', 'A1-2'),
-    ('载具不无解', '16', 'A1-2'),
-    ('5级新手号给对面的满编队上了一课', '18b', 'A2'),
-    ('一局的击杀数顶别人十局', '23', 'A3'),
-    ('单人匹配碾压满编队', '24', 'A3'),
-    ('一个人的击杀数超过对面一队人', '26', 'A3'),
-    ('1.931秒', '27', 'C'),
-    ('无倍镜火箭筒打直升机', '28', 'A4'),
-    ('一发巡航导弹能改变一局的走向', '29', 'A4'),
-    ('手机上开坦克是什么体验', '30', 'A4'),
-    ('哭着说别打了', '31', 'B'),
-    ('分钟速通', '32', 'B'),
-    ('纷纷退出游戏', '33', 'B'),
-    ('全退出了', '33', 'B'),
-    ('找退出按钮', '33', 'B'),
-    ('一个人就是满编队', '34', 'B'),
-    ('敌方终极恶梦', '35', 'C'),
-    ('帧帧致命', '36', 'C'),
-    ('一帧一个受害者', '37', 'C'),
-    ('操作上限超出对手认知范围', '38', 'C'),
-    ('节奏感拉满', '39', 'C'),
-    ('单人带飞全场', '40', 'C'),
-    ('一秒不停战斗到爽', '41', 'C'),
-    ('全程无尿点', '42', 'C'),
-    ('连杀卡点纯享', '43', 'C'),
-    ('超燃连续击杀', '44', 'C'),
-    ('单人在大战场全图乱杀', '45', 'C'),
-]
-
 # 题材族（用于句式/题材层面的观察，不是随机实验分组）
 FAMILIES = [
     ('巡航导弹族', r'导弹|巡航'),
@@ -122,7 +82,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--cur', default='stats_snapshot_2026-10-23.json')
     ap.add_argument('--prev', default='stats_snapshot_2026-10-08.json')
-    ap.add_argument('--section', default='head,seg,maturity,gate,tail,entry,family')
+    ap.add_argument('--section', default='head,seg,maturity,gate,tail,family')
     args = ap.parse_args()
     sections = {s.strip() for s in args.section.split(',') if s.strip()}
 
@@ -245,27 +205,6 @@ def main():
         print(f'  同批稿件共涨 {tot}；前 12 条占 {sum(r[0] for r in rows[:12]) / tot:.0%}')
         big = [r for r in rows if r[2] >= 1000]
         print(f'  基线 ≥1000 的 {len(big)} 条共涨 {sum(r[0] for r in big)}')
-
-    if 'entry' in sections:
-        print('\n## 标题库归因（7.23 起，库内文本 vs 库外）')
-        rows = []
-        for i in pub:
-            if i['dt'] < datetime(2026, 7, 23):
-                continue
-            no, tier = None, '库外'
-            for frag, eno, etier in ENTRY_MAP:
-                if frag in i['title_n']:
-                    no, tier = eno, etier
-                    break
-            rows.append((no, tier, i))
-        byt = {}
-        for no, tier, i in rows:
-            byt.setdefault(tier, []).append(i['view'])
-        for t in sorted(byt, key=lambda x: -len(byt[x])):
-            print('  ' + desc(byt[t], t))
-        print('\n  库内条目（按档位，含实测）：')
-        for no, tier, i in sorted([r for r in rows if r[0]], key=lambda r: (r[1], r[0])):
-            print(f'    {tier:5s} 条目{no:3s} {i["dt"]:%m-%d} {i["view"]:6d} age{i["age"]:3d}d {i["title_n"][:34]}')
 
     if 'family' in sections:
         print('\n## 题材族（8.21 起 D 期；满 14 天单独列出）')
