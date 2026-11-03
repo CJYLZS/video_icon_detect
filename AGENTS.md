@@ -75,8 +75,10 @@ video_icon_detect/
 │   ├── update_history.mjs           # 拉取 B 站稿件管理，回写 docs/titles/历史标题.md
 │   └── stats/                       # 播放量取数与分析
 │       ├── fetch_stats.mjs          # Edge/CDP 拉全部稿件统计 -> stats_snapshot*.json
-│       ├── fetch_stats_cookie.mjs   # 受限环境降级通道（解 profile cookie 直连接口）
+│       ├── fetch_stats_cookie.mjs   # 降级通道（解 profile cookie 直连接口，仅 v10 cookie 有效）
 │       ├── dump_cookie_key.py       # 解 Local State 的 DPAPI 密钥（配合上一个）
+│       ├── refresh_stats_public.py  # 无登录态：公开 view 接口原地刷新既有快照（+ --extra-bvid 补新稿）
+│       ├── title_types.py           # 18 个标题类型归属 + 各类型最高播放标题（读 标题类型库.md 的定义）
 │       └── analyze_stats.py         # 分期/成熟度/闸门/档位/题材族报表（快照与基准日参数化）
 ├── docs/                            # 说明与标题资料（索引见 docs/README.md）
 │   ├── publishing.md                # 封面生成 + 投稿流水线
@@ -168,13 +170,14 @@ python main.py clip-batch --input-dir data/test/input --output-dir data/test/out
 
 ## 标题命名（B站标题）
 
-技能 `.dsh/skills/bilibili-title-cover/SKILL.md`（工作区技能，会话技能目录里名为 `bilibili-title-cover`）是标题规则的事实来源：创作原则、14 天查重、编号格式、事实核对边界都在技能正文里，**改规则改技能，不要在这里复制一份**。
+技能 `.dsh/skills/bilibili-title-cover/SKILL.md`（工作区技能，会话技能目录里名为 `bilibili-title-cover`）是标题规则的事实来源：创作原则、语料池取法、14 天查重、编号格式都在技能正文里，**改规则改技能，不要在这里复制一份**。
 
-- 资料在 `docs/titles/`（`标题库.md` / `反向标题库.md` / `历史标题.md`）与 `docs/analytics/播放量分析.md`；索引见 `docs/README.md`。
-- 素材与定稿 `标题.txt` 在**工作区之外**的 `F:\video_edit\final_backup\<年.月>\<MMDD>\`，只读不复制（视频、清单、统计、标题同目录，是投稿源）。查重必须遍历该根目录所有日期目录的 `标题.txt`，不能只读 `历史标题.md`。
+- 资料在 `docs/titles/`（`标题类型库.md` / `反向标题库.md` / `历史标题.md`）与 `docs/analytics/播放量分析.md`；索引见 `docs/README.md`。
+- 定稿 `标题.txt` 在**工作区之外**的 `F:\video_edit\final_backup\<年.月>\<MMDD>\`，只读不复制。查重必须遍历该根目录所有日期目录的 `标题.txt`，不能只读 `历史标题.md`。
+- **标题设计不读视频素材。** 不看视频、不抽帧、不看 `封面.jpg`、不读 `<MMDD>.json`、不量成片时长；击杀数、导弹发数、地图、胜负、时长都不进短句，也不据此选写作方向。该目录里参与标题的只有 `标题.txt`；`战局统计.txt` 仅用于写 `N杀！` 前缀时取「淘汰」数。
+- 标题按语料池写：取 `stats_snapshot_*.json` 里 `view >= 800` 的已发布标题作语料，剥掉击杀数前缀和栏目后缀，不带播放量交给 Qwen 网页版（`Qwen3.8-Omni-Flash`，内置浏览器）出句。语料池取法与网页版出句流程见技能正文。
 - 标题生成是**手动触发**的，不接在 `clip` / `clip-batch` 里；投稿工具（`scripts/bili_upload.mjs`）把同级 `标题.txt` 当外部输入，缺失即失败。
 - `node scripts/update_history.mjs`（`--fix` 回写，写入前备份 `.bak`）从 B 站稿件管理拉取真实标题/状态，同步 `docs/titles/历史标题.md`；时间统一按北京时间 GMT+8。脚本从自身位置解析工作区根目录，须在 `scripts/` 下运行。
-- 核数抽帧用本仓自带 ffmpeg（`tools/ffmpeg-8.1.1-essentials_build/bin/`），不依赖系统 ffmpeg。
 
 ## classify-dir
 
