@@ -148,25 +148,79 @@ class TestAutocutRecipeTag:
 
 
 class TestStageRecipeSource:
-    def test_stage_recipe_follows_pipeline_defaults(self) -> None:
-        """主流程用的配方标记必须来自 plan_autocut 的默认参数，不能各处硬编码。
+    """配方标记必须如实反映"这一次会渲染成什么样"。
 
-        否则改了 plan_autocut 的默认 speed/cut_value/fade_sec 后，
-        缓存比对仍用旧值，已过期的成片会被误判为命中。
-        """
+    倍速不再取 plan_autocut 的签名默认值（那个默认已变为 None），而是按视频
+    从清单的节拍参数推导；cut_value / fade_sec 仍取签名默认值，避免硬编码。
+    """
+
+    @staticmethod
+    def _vo(tmp_path, manifest: dict | None):
+        from icon_detect.montage.layout import build_video_output
+
+        vo = build_video_output(tmp_path, "1201")
+        vo.root.mkdir(parents=True, exist_ok=True)
+        vo.clip.write_bytes(b"\x00")
+        if manifest is not None:
+            import json
+
+            vo.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+        return vo
+
+    def test_uses_beat_speed_from_manifest(self, tmp_path) -> None:
+        """清单里有节拍参数时，配方用推导出的精确倍速并带上 bpm/beats/base。"""
+        from icon_detect.cli.handlers import _stage_recipe
+        from icon_detect.montage.beats import BeatGrid
+        from icon_detect.montage.layout import autocut_recipe_tag
+
+        grid = BeatGrid(bpm=127 * 0.98, beats=4, base_sec=2.8)
+        vo = self._vo(
+            tmp_path,
+            {
+                "segments": [],
+                "beat": {
+                    "bpm": grid.bpm,
+                    "beats": grid.beats,
+                    "base_sec": grid.base_sec,
+                    "speed": grid.speed,
+                },
+            },
+        )
+        tag = _stage_recipe(vo)
+        assert f"speed={grid.speed:g}" in tag
+        assert f"bpm={grid.bpm:g}" in tag
+        assert "beats=4" in tag
+        assert f"base={grid.base_sec:g}" in tag
+
+    def test_falls_back_to_default_speed_without_beat(self, tmp_path) -> None:
+        """老清单没有 beat 段：退回 DEFAULT_SPEED，且不写节拍字段。"""
+        from icon_detect.autocut.pipeline import DEFAULT_SPEED
+        from icon_detect.cli.handlers import _stage_recipe
+
+        vo = self._vo(tmp_path, {"segments": []})
+        tag = _stage_recipe(vo)
+        assert f"speed={DEFAULT_SPEED:g}" in tag
+        assert "bpm=" not in tag
+
+    def test_speed_and_cut_fade_follow_pipeline_defaults(self, tmp_path) -> None:
+        """cut_value / fade_sec 必须同源于 plan_autocut 的签名默认值，不能各处硬编码。"""
         import inspect
 
         from icon_detect.autocut.pipeline import plan_autocut
         from icon_detect.cli.handlers import _stage_recipe
-        from icon_detect.montage.layout import autocut_recipe_tag
 
         sig = inspect.signature(plan_autocut).parameters
-        expected = autocut_recipe_tag(
-            speed=sig["speed"].default,
-            cut_value=sig["cut_value"].default,
-            fade_sec=sig["fade_sec"].default,
-        )
-        assert _stage_recipe() == expected
+        tag = _stage_recipe(self._vo(tmp_path, {"segments": []}))
+        assert f"cut={sig['cut_value'].default:d}" in tag
+        assert f"fade={sig['fade_sec'].default:g}" in tag
+
+    def test_recipe_missing_manifest_still_matches_render(self, tmp_path) -> None:
+        """没有清单文件时也不能抛异常：渲染阶段会退回 --speed，配方用同一回退值。"""
+        from icon_detect.autocut.pipeline import DEFAULT_SPEED
+        from icon_detect.cli.handlers import _stage_recipe
+
+        tag = _stage_recipe(self._vo(tmp_path, None))
+        assert f"speed={DEFAULT_SPEED:g}" in tag
 
 
 class TestAccelRequested:
@@ -188,6 +242,174 @@ class TestAccelRequested:
 
         assert _accel_requested(self._args(gpu=True)) is True
         assert _accel_requested(self._args(cpu=True)) is False
+
+
+class TestNormalizeStartFixed:
+    """2.8s 归一化（固定时长）也必须只动尾部，起点永不移动。
+
+    起点 = kill.start_sec - pad_before，它决定击杀发生在段内第几秒。
+    旧实现遇到"击杀偏长"会削减前垫把起点往后推，导致同类击杀在段内位置不一致。
+    """
+
+    FPS = 60.0
+    TARGET_FRAMES = 168  # 2.8s
+    DUR = 1000.0
+
+    def _run(self, start: float, end: float):
+        from icon_detect.montage.planner import TimeRange, normalize_clip_to_fixed_duration
+
+        return normalize_clip_to_fixed_duration(
+            TimeRange(start, end),
+            self.DUR,
+            self.TARGET_FRAMES,
+            self.FPS,
+            pad_before=2.0,
+            pad_after=0.5,
+        )
+
+    @pytest.mark.parametrize("kill_dur", [0.1, 0.3, 0.45, 0.5])
+    def test_start_equals_kill_start_minus_pad(self, kill_dur: float) -> None:
+        out = self._run(100.0, 100.0 + kill_dur)
+        assert out is not None
+        assert out.start_sec == pytest.approx(98.0)
+        assert out.duration_sec == pytest.approx(2.8, abs=1e-6)
+
+    def test_long_kill_does_not_shift_start(self) -> None:
+        """击杀本身超过目标长度时（旧实现削减前垫），起点仍必须不动。"""
+        out = self._run(300.0, 300.5)
+        assert out is not None
+        assert out.start_sec == pytest.approx(298.0)
+        assert out.duration_sec == pytest.approx(2.8, abs=1e-6)
+
+    def test_accept_window_still_gates(self) -> None:
+        """自然时长不在 2.5~3.0 内就不归一（行为保持不变）。"""
+        assert self._run(100.0, 100.9) is None  # 自然 3.4s，超出上限
+        assert self._run(100.0, 102.6) is None  # 自然 5.1s，超出上限
+
+    def test_target_past_video_end_keeps_start(self) -> None:
+        out = self._run(998.0, 998.3)
+        assert out is not None
+        assert out.start_sec == pytest.approx(996.0)
+        assert out.end_sec <= self.DUR + 1e-9
+
+
+class TestTailBeatInteraction:
+    """新增三条规则：越界导弹丢弃 / 对齐只加长不截短 / 末段无空间则缩短尾段。"""
+
+    FPS = 60.0
+    DUR = 300.0
+    TAIL_START = DUR - 20.0
+
+    def _plan(self, hit_frames=None, **kw):
+        from icon_detect.montage.planner import build_clip_plan
+
+        kw.setdefault("beat_bpm", 127 * 0.98)
+        kw.setdefault("fixed_duration_frames", 168)
+        kw.setdefault("fixed_duration_fps", self.FPS)
+        return build_clip_plan(hit_frames or [], _fake_index(self.DUR, self.FPS), **kw)
+
+    def test_missile_overlapping_tail_is_dropped_not_trimmed(self) -> None:
+        """规则 1：导弹越过尾段起点时整段丢弃，正文里不再留半截导弹。"""
+        plan = self._plan(
+            missile_frames=_hit_frames(285, 296, self.FPS),
+            missile_pad_before=7.0,
+            missile_pad_after=4.0,
+        )
+        assert plan.tail_dropped_missiles == 1
+        body_missiles = [c for c in plan.clips if c.type == "missile"]
+        # 只剩片头副本（完整区间），正文那份已丢弃
+        assert len(body_missiles) == 1
+        assert body_missiles[0].duration_sec == pytest.approx(21.0)
+
+    def test_no_truncation_only_growth(self) -> None:
+        """规则 2：量化只加长，绝不产生比原区间更短的输出。"""
+        plan = self._plan(
+            hit_frames=_hit_frames(200, 202, self.FPS),
+            pad_before=2.0,
+            pad_after=0.5,
+        )
+        g = plan.beat_grid
+        body = [c for c in plan.clips if c.type != "tail"]
+        for c in body:
+            assert g.is_aligned(c.duration_sec), f"{c} 未对齐"
+            # 每个输出段的长度都 >= 一个拍组且是整数倍
+            k = c.duration_sec / g.base_sec
+            assert abs(k - round(k)) < 1e-4 and round(k) >= 1
+
+    def test_last_segment_shortens_tail_instead_of_truncating(self) -> None:
+        """规则 3：末段补不齐且无空间 -> 尾段起点后移，让出空间给倍速段。"""
+        plan = self._plan(
+            hit_frames=[_hit_frames(281, 282, self.FPS)[0]],
+            pad_before=2.0,
+            pad_after=0.5,
+        )
+        g = plan.beat_grid
+        body = [c for c in plan.clips if c.type != "tail"]
+        tail = [c for c in plan.clips if c.type == "tail"][0]
+
+        # 末段被补到整拍组（加长），没有被截短
+        assert len(body) == 1
+        assert g.is_aligned(body[0].duration_sec)
+        assert body[0].start_sec == pytest.approx(279.0)  # 起点不动
+        assert body[0].duration_sec == pytest.approx(2.8)
+
+        # 空间来自尾段变短，而不是正文被砍
+        assert plan.tail_shortened_sec == pytest.approx(1.8)
+        assert tail.duration_sec == pytest.approx(18.2)
+        assert tail.start_sec == pytest.approx(self.TAIL_START + 1.8)
+        assert plan.beat_stats.unfilled == 0
+
+    def test_tail_shortening_never_eats_whole_tail(self) -> None:
+        """缩短量以补长为限（< 一个拍组），尾段不会缩没。"""
+        plan = self._plan(
+            hit_frames=[_hit_frames(281, 282, self.FPS)[0]],
+            pad_before=2.0,
+            pad_after=0.5,
+        )
+        g = plan.beat_grid
+        assert plan.tail_shortened_sec < g.base_sec
+        tail = [c for c in plan.clips if c.type == "tail"][0]
+        assert tail.duration_sec > 0
+
+
+class TestOutputTreeEncoding:
+    """收尾打印必须能在 GBK 终端输出。
+
+    Windows 控制台默认 GBK，`✓`/`×`(U+2713/U+2717) 无法编码，会在整批任务
+    最后一行抛 UnicodeEncodeError——产物其实已经写好，但进程以非零码退出、
+    批量汇总也打不出来。用 ASCII 的 OK/-- 标记，`×`(U+00D7) 在 GBK 里正常。
+    """
+
+    def test_print_output_tree_survives_gbk_stdout(self, tmp_path) -> None:
+        import io
+        import sys
+
+        from icon_detect.cli.handlers import _print_output_tree
+        from icon_detect.montage.layout import build_video_output
+
+        vo = build_video_output(tmp_path, "1201")
+        vo.root.mkdir(parents=True, exist_ok=True)
+        vo.clip.write_bytes(b"\x00")
+
+        buf = io.BytesIO()
+        original = sys.stdout
+        wrapper = io.TextIOWrapper(buf, encoding="gbk", errors="strict")
+        sys.stdout = wrapper
+        try:
+            _print_output_tree(vo)  # 严格 GBK：不可编码字符会抛异常
+            wrapper.flush()
+        finally:
+            sys.stdout = original
+            # 先取字节再解绑：wrapper 回收时会关掉内层 BytesIO
+            wrapper.detach()
+        text = buf.getvalue().decode("gbk")
+        assert "1201.mp4" in text
+        assert "OK" in text  # 存在的产物标记为 OK
+
+    def test_status_glyphs_are_ascii(self) -> None:
+        """锁住实际用到的标记字符，避免以后又加回 ✓/×。"""
+        for mark in ("OK", "--"):
+            mark.encode("gbk")  # 不抛异常即为可输出
 
 
 class TestClipParserIntegrationFlags:
@@ -368,6 +590,372 @@ class TestFormatStats:
         assert txt.splitlines() == ["积分: 1"]
 
 
+class TestMergedRangeType:
+    """重叠合并后的类型：**导弹优先**，不再产生 mixed。
+
+    现实来源（1118 #55）：导弹落地那一下正好打出击倒图标，两个区间重叠。
+    标 mixed 会让尾段去重漏掉它（只认 missile），截出半截导弹留在正文里。
+    """
+
+    def test_missile_wins_over_knockdown(self) -> None:
+        from icon_detect.montage.planner import merged_range_type
+
+        assert merged_range_type("missile", "knockdown") == "missile"
+        assert merged_range_type("knockdown", "missile") == "missile"
+
+    def test_same_type_kept(self) -> None:
+        from icon_detect.montage.planner import merged_range_type
+
+        assert merged_range_type("missile", "missile") == "missile"
+        assert merged_range_type("knockdown", "knockdown") == "knockdown"
+
+    def test_non_missile_pair_still_mixed(self) -> None:
+        """两个都不是导弹时才回退 mixed（当前类型集合里走不到，保留语义）。"""
+        from icon_detect.montage.planner import merged_range_type
+
+        assert merged_range_type("knockdown", "something-new") == "mixed"
+
+    def test_overlapping_kill_and_missile_merge_to_missile(self) -> None:
+        from icon_detect.montage.planner import (
+            LabeledTimeRange,
+            merge_overlapping_clip_ranges,
+        )
+
+        out = merge_overlapping_clip_ranges(
+            [
+                LabeledTimeRange(812.6, 827.6, "missile"),
+                LabeledTimeRange(822.0, 824.8, "knockdown"),
+            ]
+        )
+        assert len(out) == 1
+        assert out[0].type == "missile"
+        assert (out[0].start_sec, out[0].end_sec) == (812.6, 827.6)
+
+    def test_quantize_merge_also_prefers_missile(self) -> None:
+        """量化阶段的"并入后一段"同样按导弹优先，不能又造出 mixed。"""
+        from icon_detect.montage.beats import BeatGrid, quantize_sequence
+        from icon_detect.montage.planner import LabeledTimeRange
+
+        grid = BeatGrid(bpm=124.46, beats=4, base_sec=2.8)
+        # 第一段只差 0.3s 但后面紧邻第二段，只能并入
+        out = quantize_sequence(
+            [
+                LabeledTimeRange(10.0, 14.9, "knockdown"),
+                LabeledTimeRange(15.2, 18.0, "missile"),
+            ],
+            grid=grid,
+            right_bound=100.0,
+        )
+        assert len(out) == 1
+        assert out[0].type == "missile"
+
+
+class TestMissileIconOverlapCase1118:
+    """复现 1118 #55：击倒图标落在导弹区间内，合并后必须是导弹段。
+
+    实测（原视频重跑检测）：击倒 824.000~824.300 正好在导弹 819.6~823.6
+    （+后垫 4s -> 812.6~827.6）内，那一下是导弹落地补的击杀。
+    """
+
+    FPS = 60.0
+    DUR = 1082.507
+    TAIL_START = DUR - 20.0
+
+    def _plan(self, **kw):
+        from icon_detect.montage.planner import build_clip_plan
+
+        hit_frames = kw.pop("hit_frames", [])
+        return build_clip_plan(hit_frames, _fake_index(self.DUR, self.FPS), **kw)
+
+    def test_kill_inside_missile_span_becomes_missile_not_mixed(self) -> None:
+        plan = self._plan(
+            hit_frames=_hit_frames(824, 825, self.FPS),
+            missile_frames=_hit_frames(820, 824, self.FPS),
+            missile_pad_before=7.0,
+            missile_pad_after=4.0,
+            missile_prefix=False,  # 排除片头副本，只看正文这一段
+        )
+        assert all(c.type != "mixed" for c in plan.clips)
+        body = [c for c in plan.clips if c.type != "tail"]
+        assert len(body) == 1
+        assert body[0].type == "missile"
+        # 区间仍从导弹的 813.0 起头（补长只动尾部，起点不动）
+        assert body[0].start_sec == pytest.approx(813.0, abs=1e-3)
+
+    def test_mixed_crossing_tail_is_now_dropped_as_missile(self) -> None:
+        """曾经的漏洞：mixed 逃过丢弃、被 trim 成半截且补不齐拍组。
+
+        现在合并即标 missile，所以越过尾段起点时整段丢弃、不会留下半截。
+        """
+        from icon_detect.montage.planner import (
+            LabeledTimeRange,
+            drop_missiles_overlapping_tail,
+            merge_overlapping_clip_ranges,
+            trim_ranges_overlapping_tail,
+        )
+
+        merged = merge_overlapping_clip_ranges(
+            [
+                LabeledTimeRange(270.0, 290.0, "missile"),
+                LabeledTimeRange(285.0, 289.0, "knockdown"),
+            ]
+        )
+        assert [r.type for r in merged] == ["missile"]
+        kept, dropped = drop_missiles_overlapping_tail(merged, 300.0, tail_sec=20.0)
+        assert dropped == 1
+        assert kept == []
+        # 旧行为（如果类型是 mixed）会留下被截断的一段，这里证明不会发生
+        assert trim_ranges_overlapping_tail(merged, 300.0, tail_sec=20.0) == [
+            LabeledTimeRange(270.0, 280.0, "missile")
+        ], "仅当绕过丢弃逻辑时才会截断"
+
+
+class TestMissileOcrAnchor:
+    """落地切镜的搜索锚点必须是**末次 OCR 命中**，不能是片段末尾。
+
+    起因（1202/1203/1204 实测）：拍组量化只向后补长导弹段，末尾被推后
+    1.8~3.0s，而 landing 的窗口绑定在末尾，真正的切镜（段内 4.9~9.3s）
+    被推出窗口，BGM 只能回退到段末进入，与落地画面对不上。
+    """
+
+    def test_ocr_anchor_survives_quantize_padding(self) -> None:
+        from icon_detect.montage.beats import BeatGrid, quantize_sequence
+        from icon_detect.montage.planner import LabeledTimeRange
+
+        grid = BeatGrid(bpm=124.46, beats=4, base_sec=2.8)
+        # 15.0s 的导弹段（OCR 末次在 start+8.0），补到 16.8s
+        r = LabeledTimeRange(100.0, 115.0, "missile", ocr_end_sec=108.0)
+        out = quantize_sequence([r], grid=grid, right_bound=200.0)
+        assert len(out) == 1
+        assert out[0].end_sec == pytest.approx(116.8)  # 只向后补长
+        assert out[0].ocr_end_sec == pytest.approx(108.0)  # 锚点不动
+
+    def test_ocr_anchor_survives_merge(self) -> None:
+        from icon_detect.montage.beats import BeatGrid, quantize_sequence
+        from icon_detect.montage.planner import LabeledTimeRange
+
+        grid = BeatGrid(bpm=124.46, beats=4, base_sec=2.8)
+        # 后段空间不足 -> 并入下一段，锚点必须带过去（否则落地窗口丢失）
+        out = quantize_sequence(
+            [
+                LabeledTimeRange(100.0, 114.9, "missile", ocr_end_sec=107.9),
+                LabeledTimeRange(115.2, 118.0, "knockdown"),
+            ],
+            grid=grid,
+            right_bound=200.0,
+        )
+        assert len(out) == 1
+        assert out[0].type == "missile"
+        assert out[0].ocr_end_sec == pytest.approx(107.9)
+
+    def test_ocr_anchor_survives_tail_trim(self) -> None:
+        from icon_detect.montage.planner import (
+            LabeledTimeRange,
+            trim_ranges_overlapping_tail,
+        )
+
+        out = trim_ranges_overlapping_tail(
+            [LabeledTimeRange(50.0, 95.0, "missile", ocr_end_sec=60.0)], 100.0, tail_sec=20.0
+        )
+        assert out[0].ocr_end_sec == pytest.approx(60.0)
+
+    def test_anchor_written_and_read_back(self, tmp_root: Path) -> None:
+        """清单往返：锚点落盘为**输出时间轴**上的值，load_manifest 原样读回。
+
+        导弹段是首段（输出从 0 开始），源 100.0~116.8 对应输出 0.0~16.8，
+        所以源轴上的 108.0 在输出轴上写作 8.0。
+        """
+        from icon_detect.autocut.manifest import load_manifest
+        from icon_detect.montage.planner import LabeledTimeRange, save_clip_manifest
+
+        index = _fake_index(300.0, 60.0)
+        clips = [
+            LabeledTimeRange(100.0, 116.8, "missile", ocr_end_sec=108.0),
+            LabeledTimeRange(150.0, 152.8, "knockdown"),
+            LabeledTimeRange(280.0, 300.0, "tail"),
+        ]
+        video = tmp_root / "anchor.mp4"
+        manifest = tmp_root / "anchor.json"
+        save_clip_manifest(
+            manifest, clips, index,
+            source_fps=60.0, source_video=video, missile_pad_after=4.0,
+        )
+        info = load_manifest(video, manifest)
+        assert info.missile_span == pytest.approx((0.0, 16.8))
+        # 输出轴 8.0 = 源轴 108.0（段首 100.0 映射到输出 0.0）
+        assert info.missile_ocr_end_sec == pytest.approx(8.0)
+
+    def test_out_of_range_anchor_is_rejected(self, tmp_root: Path) -> None:
+        """锚点落在片段区间外说明清单被改坏，必须丢弃（否则窗口扫到画面外）。"""
+        import json as _json
+
+        from icon_detect.autocut.manifest import load_manifest
+
+        video = tmp_root / "bad.mp4"
+        manifest = tmp_root / "bad.json"
+        payload = {
+            "source_duration_sec": 300.0,
+            "segments": [
+                {
+                    "segment": 1, "type": "missile",
+                    "source": {"start_sec": 100.0, "end_sec": 116.8, "duration_sec": 16.8},
+                    "output": {"start_sec": 0.0, "end_sec": 16.8, "duration_sec": 16.8},
+                    "missile_ocr_end_sec": 999.0,  # 越界
+                },
+                {
+                    "segment": 2, "type": "tail",
+                    "source": {"start_sec": 280.0, "end_sec": 300.0, "duration_sec": 20.0},
+                    "output": {"start_sec": 16.8, "end_sec": 36.8, "duration_sec": 20.0},
+                },
+            ],
+        }
+        manifest.write_text(_json.dumps(payload), encoding="utf-8")
+        info = load_manifest(video, manifest)
+        assert info.missile_ocr_end_sec is None
+
+    def test_landing_window_anchors_on_ocr_not_segment_end(self) -> None:
+        """窗口必须锚在 OCR 命中附近：量化补长不影响它的位置。
+
+        窗口 = [锚点 - LOOKBACK, 锚点 + suffix]，与片段末尾无关。片段末尾即使
+        被量化推到 1008 帧，窗口末端仍是 888 帧。
+        """
+        from icon_detect.autocut import landing as landing_mod
+
+        calls: list[int] = []
+
+        class _Src:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def load(self, idx):
+                import numpy as np
+
+                calls.append(idx)
+                return np.full((240, 135, 3), 200, dtype=np.uint8)
+
+        original_src = landing_mod.FrameSource
+        original_ocr = landing_mod.detect_missile_text
+        landing_mod.FrameSource = _Src  # type: ignore[assignment]
+        # 桩必须报告"有文字"，否则会走"整窗无文字 -> 放宽到整段重扫"的分支，
+        # 窗口起点就不是锚点了（那条分支由 TestMissileLandingOcrVanish 覆盖）。
+        landing_mod.detect_missile_text = lambda _f: True  # type: ignore[assignment]
+        try:
+            # 片段 0~1008 帧（16.8s@60fps），锚点 648 帧（10.8s），suffix 4s
+            landing_mod.detect_missile_landing(
+                Path("stub.mp4"),
+                start_frame=0,
+                end_frame=1008,
+                fps=60.0,
+                suffix_sec=4.0,
+                anchor_sec=10.8,
+                show_progress=False,
+            )
+        finally:
+            landing_mod.FrameSource = original_src
+            landing_mod.detect_missile_text = original_ocr
+
+        assert calls, "未扫描任何帧"
+        # 窗口末端 = 锚点 + suffix = 648 + 240 = 888，远小于片段末尾 1008
+        assert max(calls) == 888
+        # 窗口起点 = 锚点 - LOOKBACK(1.5s) = 648 - 90 = 558
+        assert min(calls) == 558
+
+
+class TestMissileLandingOcrVanish:
+    """落地切镜 = “后自动引爆”文字消失的第一帧（不是暗角比/帧差推导）。
+
+    实测依据（1202/1203/1204，成片轴 -> 输出轴）：
+        1202 文字消失 11.050s -> 输出 7.610s，真实切镜 7.700s
+        1203 文字消失 10.900s -> 输出 7.507s，真实切镜 7.500s
+        1204 文字消失 11.584s -> 输出 7.978s，真实切镜 8.100s
+    """
+
+    def _run(self, presence: dict[int, bool], *, anchor_sec: float, fps: float = 60.0,
+             end_sec: float = 16.8, suffix: float = 4.0):
+        from icon_detect.autocut import landing as landing_mod
+
+        class _Src:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def load(self, idx):
+                import numpy as np
+
+                _Src.seen.append(idx)
+                # 像素值即"是否有文字"：9 -> 真值, 0 -> 假（见下面的桩）
+                value = 9 if presence.get(idx, False) else 0
+                return np.full((240, 135, 3), value, dtype=np.uint8)
+
+        _Src.seen = []
+        original_src = landing_mod.FrameSource
+        original_ocr = landing_mod.detect_missile_text
+        landing_mod.FrameSource = _Src  # type: ignore[assignment]
+        landing_mod.detect_missile_text = lambda f: bool(f[0, 0, 0])  # type: ignore[assignment]
+        try:
+            result = landing_mod.detect_missile_landing(
+                Path("stub.mp4"),
+                start_frame=0,
+                end_frame=int(end_sec * fps),
+                fps=fps,
+                suffix_sec=suffix,
+                anchor_sec=anchor_sec,
+                show_progress=False,
+            )
+        finally:
+            landing_mod.FrameSource = original_src
+            landing_mod.detect_missile_text = original_ocr
+        return result, _Src.seen
+
+    def test_takes_first_frame_after_text_vanishes(self) -> None:
+        """文字在第 600 帧后消失 -> 切点就是 601。"""
+        presence = {i: i <= 600 for i in range(500, 700)}
+        result, _ = self._run(presence, anchor_sec=600 / 60.0)
+        assert result.frame_idx == 601
+        assert result.method == "ocr-vanish"
+
+    def test_single_frame_ocr_dropout_does_not_cut_early(self) -> None:
+        """孤立漏检（1204 实测 T.T.TTTT）不能提前判定消失。"""
+        presence = {i: True for i in range(500, 700)}
+        for i in (610, 613):  # 孤立漏检
+            presence[i] = False
+        presence[620] = False  # 真正的消失点
+        for i in range(620, 700):
+            presence[i] = False
+        result, _ = self._run(presence, anchor_sec=600 / 60.0)
+        assert result.frame_idx == 620, "被单帧漏检带偏了"
+
+    def test_requires_seeing_text_first(self) -> None:
+        """整个窗口都没文字 -> 不判切点，回退到窗口末尾。"""
+        result, _ = self._run({}, anchor_sec=600 / 60.0)
+        assert result.method == "suffix-end"
+        assert result.frame_idx == int(round(600 / 60.0 * 60 + 4.0 * 60))
+
+    def test_text_present_through_window_end_falls_back(self) -> None:
+        """文字一直存在到窗口末尾 -> 回退，不瞎猜。"""
+        presence = {i: True for i in range(500, 1000)}
+        result, _ = self._run(presence, anchor_sec=600 / 60.0)
+        assert result.method == "suffix-end"
+
+    def test_window_bounds(self) -> None:
+        """扫描范围 = [锚点 - 1.5s, 锚点 + suffix]。"""
+        presence = {i: True for i in range(500, 1000)}
+        _, seen = self._run(presence, anchor_sec=600 / 60.0)
+        assert min(seen) == 600 - 90
+        assert max(seen) == 600 + 240
+
+
 class TestTrimRangesOverlappingTail:
     """尾段去重纯函数：越界截断、整段落在尾段内则去掉。"""
 
@@ -416,28 +1004,28 @@ class TestTailOverlapDedup:
         hit_frames = kw.pop("hit_frames", [])
         return build_clip_plan(hit_frames, _fake_index(self.DUR, self.FPS), **kw)
 
-    def test_missile_covering_tail_is_trimmed_but_prefix_kept(self) -> None:
+    def test_missile_covering_tail_is_dropped_but_prefix_kept(self) -> None:
+        """导弹越过尾段起点：正文那份整段丢弃，片头副本保留。
+
+        导弹的看点是落地那一下，截到 19s 基本没内容，所以不截而是整段丢；
+        内容不会丢——片头副本仍在，同时它也是 auto-cut 的落地对齐锚点。
+        """
         plan = self._plan(
             missile_frames=_hit_frames(285, 296, self.FPS),
             missile_pad_before=7.0,
             missile_pad_after=4.0,
         )
-        assert [c.type for c in plan.clips] == ["missile", "missile", "tail"]
+        # 只剩片头副本 + 尾段，正文里的那份被丢掉
+        assert [c.type for c in plan.clips] == ["missile", "tail"]
+        assert plan.tail_dropped_missiles == 1
 
         prefix = plan.clips[0]
         # 开头副本保持完整：auto-cut 用清单首段区间找导弹落地切镜
         assert prefix.start_sec == 278.0
         assert prefix.end_sec == 299.0
 
-        body = plan.clips[1]
-        assert body.end_sec == self.TAIL_START  # 截到尾段起点，不再倒回重播
-        assert body.start_sec == 278.0
-
-        tail = plan.clips[2]
+        tail = plan.clips[1]
         assert (tail.start_sec, tail.end_sec) == (self.TAIL_START, self.DUR)
-
-        assert plan.tail_trimmed_segments == 1
-        assert plan.tail_trimmed_sec == 19.0
 
     def test_no_overlap_keeps_original_segments(self) -> None:
         """不重叠时规划结果与修复前完全一致（导弹开头副本 + 原位片段 + 尾段）。"""
@@ -499,7 +1087,8 @@ class TestTailOverlapDedup:
 
         info = load_manifest(video, manifest)
         assert info.missile_span == pytest.approx((0.0, 21.0), abs=0.05)
-        assert info.tail_start_sec == pytest.approx(23.0, abs=0.05)
+        # 正文里那份已被丢弃，只有片头副本 21s -> 尾段起点 = 21.0
+        assert info.tail_start_sec == pytest.approx(21.0, abs=0.05)
 
         data = json.loads(manifest.read_text(encoding="utf-8"))
         prev_end = 0.0

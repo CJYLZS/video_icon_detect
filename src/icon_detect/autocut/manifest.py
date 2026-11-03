@@ -30,6 +30,11 @@ class ManifestInfo:
     tail_start_sec: float | None
     missile_span: tuple[float, float] | None  # (start_sec, end_sec)，仅当首段为导弹
     missile_pad_after_sec: float | None = None  # 清单记录的导弹片段后延秒数（落地切镜搜索后缀）
+    missile_ocr_end_sec: float | None = None  # 末次导弹 OCR 命中（落地切镜搜索锚点）
+    beat_speed: float | None = None  # 第一阶段按 BPM 推导出的精确倍速
+    beat_bpm: float | None = None
+    beat_beats: int | None = None
+    beat_base_sec: float | None = None
 
 
 def probe_media_info(video_path: Path) -> MediaInfo:
@@ -97,7 +102,9 @@ def load_manifest(video_path: Path, json_path: Path | None = None) -> ManifestIn
     if json_path is None:
         json_path = video_path.with_suffix(".json")
     if not json_path.is_file():
-        return ManifestInfo(path=None, tail_start_sec=None, missile_span=None)
+        return ManifestInfo(
+            path=None, tail_start_sec=None, missile_span=None, missile_ocr_end_sec=None
+        )
 
     data = json.loads(json_path.read_text(encoding="utf-8"))
     segments = data.get("segments") or []
@@ -111,7 +118,10 @@ def load_manifest(video_path: Path, json_path: Path | None = None) -> ManifestIn
                 tail_start = float(start)
             break
 
+    # 锚点与 missile_span 同在**输出时间轴**（清单里所有时间都是输出轴）。
+    # landing 用 index.locate_* 把它映射回输入视频帧号，两种时间轴不能混用。
     missile_span: tuple[float, float] | None = None
+    missile_ocr_end: float | None = None
     if segments:
         first = segments[0]
         if first.get("type") == "missile":
@@ -119,6 +129,16 @@ def load_manifest(video_path: Path, json_path: Path | None = None) -> ManifestIn
             s, e = out.get("start_sec"), out.get("end_sec")
             if s is not None and e is not None and float(e) > float(s):
                 missile_span = (float(s), float(e))
+            raw_ocr = first.get("missile_ocr_end_sec")
+            if raw_ocr is not None and missile_span is not None:
+                try:
+                    value = float(raw_ocr)
+                except (TypeError, ValueError):
+                    value = 0.0
+                # 只接受落在片段区间内的值：越界的锚点说明清单被改坏过，
+                # 用它当窗口会把搜索区推到画面之外。
+                if missile_span[0] <= value <= missile_span[1]:
+                    missile_ocr_end = value
 
     # 落地切镜搜索后缀：save_clip_manifest 仅在 --missile 开启时写入。
     # 老清单没有该字段、或值非法/非正（会让搜索窗口塌成 1s 预滚）时一律留空，
@@ -133,9 +153,44 @@ def load_manifest(video_path: Path, json_path: Path | None = None) -> ManifestIn
         if value > 0:
             pad_after = value
 
+    # 节拍参数：第一阶段按 BPM 量化并算出精确倍速，写进 beat 段。
+    # 第二阶段优先采用它（同一份清单=同一条渲染配方），缺失时回退到 --speed。
+    beat_speed = beat_bpm = beat_beats = beat_base_sec = None
+    raw_beat = data.get("beat")
+    if isinstance(raw_beat, dict):
+        try:
+            sp = float(raw_beat["speed"])
+            if sp > 0:
+                beat_speed = sp
+        except (KeyError, TypeError, ValueError):
+            pass
+        try:
+            bp = float(raw_beat["bpm"])
+            if bp > 0:
+                beat_bpm = bp
+        except (KeyError, TypeError, ValueError):
+            pass
+        try:
+            bs = int(raw_beat["beats"])
+            if bs > 0:
+                beat_beats = bs
+        except (KeyError, TypeError, ValueError):
+            pass
+        try:
+            bb = float(raw_beat["base_sec"])
+            if bb > 0:
+                beat_base_sec = bb
+        except (KeyError, TypeError, ValueError):
+            pass
+
     return ManifestInfo(
         path=json_path,
         tail_start_sec=tail_start,
         missile_span=missile_span,
         missile_pad_after_sec=pad_after,
+        missile_ocr_end_sec=missile_ocr_end,
+        beat_speed=beat_speed,
+        beat_bpm=beat_bpm,
+        beat_beats=beat_beats,
+        beat_base_sec=beat_base_sec,
     )

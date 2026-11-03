@@ -19,6 +19,10 @@ from .render import build_autocut_command, output_duration_sec, resolve_gpu_mode
 
 DEFAULT_BGM = ROOT / "data" / "bgm.wav"
 
+# 无节拍参数时的回退倍速（历史常量）。正常路径由清单里的 BPM 推导得到精确值，
+# 这里只服务于缺少 beat 段的老清单。
+DEFAULT_SPEED = 1.45
+
 
 @dataclass
 class AutoCutPlan:
@@ -32,7 +36,7 @@ class AutoCutPlan:
     cut_result: CutResult | None  # 尾部按钮截断点
     align_result: AlignResult | None  # BGM 对齐点（导弹落地切镜，源时间轴）
     cut_frame: int  # 实际截断帧号（未检出时 = 总帧数）
-    speed: float = 1.45
+    speed: float = DEFAULT_SPEED
     fade_sec: float = 15.0
     bgm: Path | None = DEFAULT_BGM
     cut_value: int = 113  # 仅用于配方标记（检测本身已在 plan_autocut 内完成）
@@ -43,7 +47,12 @@ class AutoCutPlan:
         from ..montage.layout import autocut_recipe_tag
 
         return autocut_recipe_tag(
-            speed=self.speed, cut_value=self.cut_value, fade_sec=self.fade_sec
+            speed=self.speed,
+            cut_value=self.cut_value,
+            fade_sec=self.fade_sec,
+            bpm=self.manifest.beat_bpm,
+            beats=self.manifest.beat_beats,
+            base_sec=self.manifest.beat_base_sec,
         )
 
     @property
@@ -84,14 +93,14 @@ class AutoCutPlan:
         if self.align_result is not None:
             if self.align_result.method == "suffix-end":
                 lines.append(
-                    f"BGM 对齐: 导弹片段结尾（后缀窗口内未检出落地切镜，回退）"
+                    f"BGM 对齐: 导弹片段结尾（窗口内未检出文字消失点，回退）"
                     f"帧 {self.align_result.frame_idx} ({self.align_result.t_sec:.3f}s) -> "
                     f"BGM 于输出 {self.align_sec_out:.3f}s 进入"
                 )
             else:
                 lines.append(
-                    f"BGM 对齐: 导弹落地切镜 {self.align_result.method} "
-                    f"帧 {self.align_result.frame_idx} ({self.align_result.t_sec:.3f}s) -> "
+                    f"BGM 对齐: “后自动引爆”文字消失帧 {self.align_result.frame_idx} "
+                    f"({self.align_result.t_sec:.3f}s) -> "
                     f"BGM 于输出 {self.align_sec_out:.3f}s 进入"
                 )
         else:
@@ -117,14 +126,19 @@ def plan_autocut(
     output: Path | None = None,
     bgm: Path | None = DEFAULT_BGM,
     json_path: Path | None = None,
-    speed: float = 1.45,
+    speed: float | None = None,
     cut_value: int = 113,
     fade_sec: float = 15.0,
     tail_sec: float = 20.0,
     missile_pad_after: float | None = None,
     show_progress: bool = True,
 ) -> AutoCutPlan:
-    """检测阶段：不写任何视频文件，返回完整计划。"""
+    """检测阶段：不写任何视频文件，返回完整计划。
+
+    speed=None 时优先采用清单里由 BPM 推导的精确倍速（第一阶段已按拍组量化，
+    片段长度都是拍组整数倍，只需一个全局倍速即可全部踩在拍点上）；
+    清单没有节拍信息（老清单/手写清单）时回退到 --speed，再回退到 1.45。
+    """
     if not video.is_file():
         raise FileNotFoundError(f"视频不存在: {video}")
     if bgm is not None and not bgm.is_file():
@@ -134,6 +148,20 @@ def plan_autocut(
         print_step(1, 3, "探测媒体信息并解析同名 JSON 清单...")
     info = probe_media_info(video)
     manifest = load_manifest(video, json_path)
+
+    # 倍速：显式 --speed > 清单节拍 > 历史常量 1.45
+    if speed is None:
+        if manifest.beat_speed is not None:
+            speed = manifest.beat_speed
+            if show_progress:
+                print(
+                    f"  倍速: {speed:.6f}（清单节拍推导；"
+                    f"BPM {manifest.beat_bpm:g} × {manifest.beat_beats} 拍 / {manifest.beat_base_sec:g}s）"
+                )
+        else:
+            speed = DEFAULT_SPEED
+    if speed <= 0:
+        raise ValueError(f"倍速必须为正数: {speed}")
 
     # 前后分切点：优先 JSON 尾段起点（尾段可能不足 20s）；无清单时按"倒数 tail_sec 秒"
     if manifest.tail_start_sec is not None:
@@ -169,14 +197,23 @@ def plan_autocut(
         else:
             suffix_sec = MISSILE_PAD_AFTER
         if show_progress:
-            print_step(2, 3, f"检测开头导弹片段的落地切镜点（末尾 {suffix_sec:.1f}s 后缀）...")
+            anchor_note = (
+                f"，锚点 末次OCR {manifest.missile_ocr_end_sec:.2f}s"
+                if manifest.missile_ocr_end_sec is not None
+                else "，锚点 片段末尾（老清单）"
+            )
+            print_step(2, 3, f"扫描“后自动引爆”文字消失点（后缀 {suffix_sec:.1f}s{anchor_note}）...")
         ms, me = manifest.missile_span
+        # 清单里所有时间（含 missile_span、missile_ocr_end_sec）都在**成片时间轴**，
+        # 而这里扫描的就是成片本身，两者同一坐标系，锚点直接传即可
+        # （帧号由 landing 内部换算）。
         align_result = detect_missile_landing(
             video,
             start_frame=index.locate_first_at_or_after(ms),
             end_frame=index.locate_last_at_or_before(me),
             fps=info.fps,
             suffix_sec=suffix_sec,
+            anchor_sec=manifest.missile_ocr_end_sec,
             show_progress=show_progress,
         )
 
@@ -245,7 +282,7 @@ def run_autocut(
     output: Path | None = None,
     bgm: Path | None = DEFAULT_BGM,
     json_path: Path | None = None,
-    speed: float = 1.45,
+    speed: float | None = None,
     cut_value: int = 113,
     fade_sec: float = 15.0,
     tail_sec: float = 20.0,

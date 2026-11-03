@@ -152,6 +152,9 @@ def run_clip(
     fixed_duration_frames: int = DEFAULT_FIXED_DURATION_FRAMES,
     fixed_duration_accept_min: float = FIXED_DURATION_ACCEPT_MIN,
     fixed_duration_accept_max: float = FIXED_DURATION_ACCEPT_MAX,
+    beat_bpm: float | None = None,
+    beat_beats: int = 4,
+    beat_base_sec: float | None = None,
 ) -> ClipPlan:
     if show_progress:
         mode_tag = "检测" if not enable_missile else "击倒 + 导弹检测"
@@ -186,6 +189,9 @@ def run_clip(
         fixed_duration_fps=output_fps,
         fixed_duration_accept_min=fixed_duration_accept_min,
         fixed_duration_accept_max=fixed_duration_accept_max,
+        beat_bpm=beat_bpm,
+        beat_beats=beat_beats,
+        beat_base_sec=beat_base_sec,
     )
 
     if show_progress:
@@ -209,6 +215,8 @@ def run_clip(
                 f"      （与尾段重叠的 {plan.tail_trimmed_segments} 段已截到尾段起点，"
                 f"避免重复播放 {plan.tail_trimmed_sec:.2f}s）"
             )
+        if plan.beat_summary_line:
+            print(f"      {plan.beat_summary_line}")
         if plan.clip_merged_count:
             print(f"      （集锦区间重叠合并了 {plan.clip_merged_count} 段）")
         elif plan.clip_count == (plan.icon_event_count + plan.missile_event_count):
@@ -230,6 +238,7 @@ def run_clip(
         source_fps=output_fps,
         source_video=config.video,
         missile_pad_after=missile_pad_after if enable_missile else None,
+        beat_grid=plan.beat_grid,
     )
     if show_progress:
         print(f"      片段清单: {manifest_path}")

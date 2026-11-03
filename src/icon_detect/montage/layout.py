@@ -21,7 +21,10 @@ from pathlib import Path
 # 第二阶段渲染配方版本：render.py 的滤镜语义每次发生实质变化都要 +1，
 # 使已生成的旧成片自动失效重做（历史成片无标记，同样视为过期）。
 #   v1: aresample=SR:first_pts=0 重同步替代 asetpts=N/SR/TB，修复音画累积漂移
-AUTOCUT_RECIPE_VERSION = 1
+#   v2: 片段长度按 BPM 拍组量化 + 倍速由 BPM 推导，成拍节奏与 v1 不同
+#   v3: 落地切镜窗口锚定末次导弹 OCR（missile_ocr_end_sec），不再随量化补长后移
+#   v4: 落地切镜判据改为“后自动引爆”文字消失的第一帧（去掉暗角比状态机 + 帧差精化）
+AUTOCUT_RECIPE_VERSION = 4
 
 # 内嵌标记的前缀，便于从 comment 里辨识（用户自己写的 comment 不会被误判）
 _RECIPE_PREFIX = "autocut-v"
@@ -64,17 +67,32 @@ def stage_one_cached(vo: VideoOutput, *, force: bool = False) -> bool:
     return vo.clip.is_file() and vo.manifest.is_file()
 
 
-def autocut_recipe_tag(*, speed: float, cut_value: int, fade_sec: float) -> str:
+def autocut_recipe_tag(
+    *,
+    speed: float,
+    cut_value: int,
+    fade_sec: float,
+    bpm: float | None = None,
+    beats: int | None = None,
+    base_sec: float | None = None,
+) -> str:
     """当前渲染配方标记：版本号 + 影响成片内容的关键参数。
 
     写入成片的 comment metadata，供 autocut_cached 比对。
     版本号覆盖"滤镜逻辑变了"，参数覆盖"命令行参数变了"，两者任一不同即需重做。
     格式扁平且不含引号/换行，可安全作为 ffmpeg -metadata 的值。
+
+    节拍参数（bpm/beats/base）也要进标记：它们决定第一阶段的片段长度量化，
+    speed 只是三条参数的推导结果，单看 speed 无法区分"换了 BPM 但倍速碰巧相同"。
     """
-    return (
-        f"{_RECIPE_PREFIX}{AUTOCUT_RECIPE_VERSION};"
-        f"speed={speed:g};cut={cut_value:d};fade={fade_sec:g}"
-    )
+    parts = [f"{_RECIPE_PREFIX}{AUTOCUT_RECIPE_VERSION}", f"speed={speed:g}"]
+    if bpm is not None and beats is not None and base_sec is not None:
+        parts.append(f"bpm={bpm:g}")
+        parts.append(f"beats={beats:d}")
+        parts.append(f"base={base_sec:g}")
+    parts.append(f"cut={cut_value:d}")
+    parts.append(f"fade={fade_sec:g}")
+    return ";".join(parts)
 
 
 def read_recipe_tag(video: Path) -> str | None:

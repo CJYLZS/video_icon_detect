@@ -443,7 +443,7 @@ class TestMissileSuffixResolution:
     （清单没回读该字段时 `--missile-pad-after` 改了值也不生效）。
     """
 
-    def _suffix(self, monkeypatch, tmp_json_dir: Path, *, manifest_pad, param_pad):
+    def _suffix(self, monkeypatch, tmp_json_dir: Path, *, manifest_pad, param_pad, ocr_end=None):
         from icon_detect.autocut import pipeline
         from icon_detect.autocut.landing import AlignResult
         from icon_detect.autocut.manifest import ManifestInfo, MediaInfo
@@ -465,6 +465,7 @@ class TestMissileSuffixResolution:
             lambda v, j=None: ManifestInfo(
                 path=None, tail_start_sec=50.0, missile_span=(0.0, 20.0),
                 missile_pad_after_sec=manifest_pad,
+                missile_ocr_end_sec=ocr_end,
             ),
         )
         monkeypatch.setattr(
@@ -477,8 +478,12 @@ class TestMissileSuffixResolution:
         )
         monkeypatch.setattr(pipeline, "detect_countdown_cut", lambda *a, **k: None)
 
-        def _landing(_video, *, start_frame, end_frame, fps, suffix_sec, show_progress=True):
+        def _landing(
+            _video, *, start_frame, end_frame, fps, suffix_sec,
+            anchor_sec=None, show_progress=True,
+        ):
             seen["suffix"] = suffix_sec
+            seen["anchor"] = anchor_sec
             return AlignResult(frame_idx=end_frame, t_sec=end_frame / fps, method="suffix-end")
 
         monkeypatch.setattr(pipeline, "detect_missile_landing", _landing)
@@ -496,3 +501,46 @@ class TestMissileSuffixResolution:
 
         got = self._suffix(monkeypatch, tmp_json_dir, manifest_pad=None, param_pad=None)
         assert got == MISSILE_PAD_AFTER
+
+    def test_ocr_anchor_is_passed_through(self, monkeypatch, tmp_json_dir: Path):
+        """清单里的末次 OCR 命中要传给落地检测（窗口锚点，不是片段末尾）。"""
+        from icon_detect.autocut import pipeline
+        from icon_detect.autocut.landing import AlignResult
+        from icon_detect.autocut.manifest import ManifestInfo, MediaInfo
+        from icon_detect.video.index import VideoPtsIndex
+
+        video = tmp_json_dir / "v.mp4"
+        video.write_bytes(b"stub")
+        seen: dict = {}
+        monkeypatch.setattr(
+            pipeline, "probe_media_info",
+            lambda p: MediaInfo(
+                width=1920, height=1080, fps=60.0,
+                duration_sec=100.0, has_audio=True, sample_rate=44100,
+            ),
+        )
+        monkeypatch.setattr(
+            pipeline, "load_manifest",
+            lambda v, j=None: ManifestInfo(
+                path=None, tail_start_sec=50.0, missile_span=(0.0, 20.0),
+                missile_pad_after_sec=4.0, missile_ocr_end_sec=12.5,
+            ),
+        )
+        monkeypatch.setattr(
+            pipeline, "load_or_build_index",
+            lambda v: VideoPtsIndex(
+                frame_indices=tuple(range(6000)),
+                pts_sec=tuple(i / 60.0 for i in range(6000)),
+                duration_sec=100.0,
+            ),
+        )
+        monkeypatch.setattr(pipeline, "detect_countdown_cut", lambda *a, **k: None)
+
+        def _landing(_video, *, start_frame, end_frame, fps, suffix_sec,
+                     anchor_sec=None, show_progress=True):
+            seen["anchor"] = anchor_sec
+            return AlignResult(frame_idx=end_frame, t_sec=end_frame / fps, method="suffix-end")
+
+        monkeypatch.setattr(pipeline, "detect_missile_landing", _landing)
+        pipeline.plan_autocut(video, bgm=None, show_progress=False)
+        assert seen["anchor"] == 12.5

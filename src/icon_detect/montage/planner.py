@@ -28,6 +28,11 @@ class TimeRange:
 @dataclass(frozen=True)
 class LabeledTimeRange(TimeRange):
     type: str = ""
+    # 仅导弹片段：末次"后自动引爆"OCR 命中时刻（源时间轴）。
+    # 落地切镜必然发生在这之后、missile_pad_after 之内，因此第二阶段
+    # 用它当搜索锚点，而不是用片段末尾——片段末尾会被节拍量化向后推，
+    # 把真正的切镜推出窗口（1202/1203/1204 实测如此）。
+    ocr_end_sec: float | None = None
 
 
 @dataclass
@@ -43,6 +48,18 @@ class ClipPlan:
     fixed_duration_normalized: int = 0
     tail_trimmed_segments: int = 0  # 与尾段重叠、被截到尾段起点的正文段数（去重）
     tail_trimmed_sec: float = 0.0  # 上述裁剪共去掉的重复播放秒数
+    tail_dropped_missiles: int = 0  # 与尾段重叠、被整段丢弃的导弹片段数
+    tail_shortened_sec: float = 0.0  # 为让末段对齐拍组，尾段起点后移的秒数
+    tail_start_sec: float | None = None  # 实际尾段起点（源时间轴）
+    beat_grid: object | None = None  # 节拍网格（montage.beats.BeatGrid），未量化时为 None
+    beat_stats: object | None = None  # 量化统计（montage.beats.QuantizeStats）
+    beat_speed: float | None = None  # 由 BPM 推导出的精确倍速（第二阶段直接使用）
+
+    @property
+    def beat_summary_line(self) -> str | None:
+        if self.beat_grid is None or self.beat_stats is None:
+            return None
+        return self.beat_stats.summary_line(self.beat_grid)
 
     @property
     def hit_count(self) -> int:
@@ -154,37 +171,28 @@ def normalize_clip_to_fixed_duration(
     accept_min_sec: float = FIXED_DURATION_ACCEPT_MIN,
     accept_max_sec: float = FIXED_DURATION_ACCEPT_MAX,
 ) -> TimeRange | None:
+    """把自然长度归一到固定时长，**起点固定不动，只动尾部**。
+
+    起点 = kill.start_sec - pad_before，任何情况下都不前移也不后移：
+    它决定了击杀发生在段内第几秒，也决定这一段从哪个画面开始。
+    偏短就延长尾垫，偏长就从尾部削减尾垫；尾垫削到 0 仍偏长时，
+    保留自然长度（宁可不对齐也不动起点、不截断击杀）。
+    """
     natural_dur = kill.duration_sec + pad_before + pad_after
     if natural_dur < accept_min_sec or natural_dur > accept_max_sec:
         return None
 
     target_sec = target_frames / output_fps
-
-    # 主路径：前垫固定不动，只调整后垫 → 击杀瞬间在段落内的偏移量恒定。
-    # 长度精确 = target_frames，代价是后垫长度可变（0.3~0.8s 等）。
     start = max(0.0, kill.start_sec - pad_before)
-    tail_sec = start + target_sec - kill.end_sec
-    if tail_sec >= 0.0:
-        end = min(video_duration, start + target_sec)
-        if end > start:
-            return TimeRange(start, end)
-        return None
+    end = start + target_sec
 
-    # 回退路径：击杀过长导致后垫为负（无法在不截断击杀的前提下凑满前垫+目标长度），
-    # 退回两侧调整（偏长削前垫 / 偏短补后垫），保证击杀画面完整，代价是偏移量不再恒定。
-    natural_frames = natural_dur * output_fps
-    excess_frames = natural_frames - target_frames
+    if end > video_duration:
+        # 目标长度会越过视频末尾：保留自然结尾，不为了对齐而缩短起点
+        natural_end = min(video_duration, kill.end_sec + pad_after)
+        if natural_end <= start:
+            return None
+        return TimeRange(start, natural_end)
 
-    adj_before = pad_before
-    adj_after = pad_after
-
-    if excess_frames > 0:
-        adj_before = max(0.0, pad_before - excess_frames / output_fps)
-    else:
-        adj_after = pad_after + abs(excess_frames) / output_fps
-
-    start = max(0.0, kill.start_sec - adj_before)
-    end = min(video_duration, kill.end_sec + adj_after)
     if end <= start:
         return None
     return TimeRange(start, end)
@@ -227,8 +235,72 @@ def trim_ranges_overlapping_tail(
             continue  # 完全落在尾段内：尾段已覆盖，去重
         end = min(r.end_sec, tail_start)
         if end > r.start_sec:
-            out.append(LabeledTimeRange(start_sec=r.start_sec, end_sec=end, type=r.type))
+            out.append(
+                LabeledTimeRange(
+                    start_sec=r.start_sec, end_sec=end, type=r.type, ocr_end_sec=r.ocr_end_sec
+                )
+            )
     return out
+
+
+def drop_missiles_overlapping_tail(
+    ranges: list[LabeledTimeRange],
+    video_duration: float,
+    *,
+    tail_sec: float = TAIL_APPEND_SEC,
+) -> tuple[list[LabeledTimeRange], int]:
+    """丢弃与尾段重叠的**导弹**片段；击倒片段仍走 trim。
+
+    导弹片段跨越尾段起点时，既不能留在正文（前段倍速播一次、尾段原速再播一次，
+    表现为画面倒回重放），也不该像击倒片段那样截到尾段起点——导弹的看点是
+    落地那一下，截掉尾部的导弹基本没内容了。所以整段丢弃。
+
+    与导弹重叠的击倒段在合并时已标成 `missile`（`merged_range_type`），
+    因此这里一并按导弹处理：那种重叠基本只来自"导弹落地正好打出击倒图标"，
+    图标就在导弹段的画面里，不需要为它单独留一段。
+
+    内容不会丢：开头的**前置导弹副本**来自 m_clips，不参与这里，仍会在片头
+    以倍速播一次（同时承担 auto-cut 的落地对齐锚点）。
+
+    返回 (保留下来的区间, 丢弃个数)。
+    """
+    if video_duration <= 0 or tail_sec <= 0:
+        return list(ranges), 0
+    tail_start = max(0.0, video_duration - tail_sec)
+    kept: list[LabeledTimeRange] = []
+    dropped = 0
+    for r in ranges:
+        # 与导弹重叠合并出来的段已是 missile 类型（见 merged_range_type），
+        # 所以这里不需要再单独处理 mixed：命中"击倒图标 + 导弹落地"时，
+        # 整段按导弹丢，不留半截。
+        if r.type == "missile" and r.end_sec > tail_start + 1e-9:
+            dropped += 1
+            continue
+        kept.append(r)
+    return kept, dropped
+
+
+def merged_range_type(a: str, b: str) -> str:
+    """两段不同类型重叠合并后该标什么类型。
+
+    **导弹优先**：击倒图标与巡航导弹重叠时标 `missile`，不标 `mixed`。
+
+    现实里这种重叠几乎只有一个来源：导弹落地那一下正好打出击倒图标。
+    导弹段本身已经包含了那段画面的全部内容（含爆炸与图标），再单独强调
+    "这里还有个击倒"没有意义；而标成 `mixed` 会带来两个副作用：
+
+    - 尾段去重（`drop_missiles_overlapping_tail`）只认 `missile`，`mixed` 会
+      漏到 trim 分支，把一段导弹截成半截留在正文里，既没内容又补不齐拍组；
+    - 后续任何按类型分支的逻辑都必须额外考虑第三种类型。
+
+    所以合并后的类型一律取导弹。两个非导弹类型仍回退到 `mixed`（当前
+    类型集合里走不到，保留是为了以后新增类型时不至于悄悄错标）。
+    """
+    if a == b:
+        return a
+    if "missile" in (a, b):
+        return "missile"
+    return "mixed"
 
 
 def merge_overlapping_clip_ranges(ranges: list[LabeledTimeRange]) -> list[LabeledTimeRange]:
@@ -239,11 +311,14 @@ def merge_overlapping_clip_ranges(ranges: list[LabeledTimeRange]) -> list[Labele
     for r in ordered[1:]:
         prev = out[-1]
         if r.start_sec <= prev.end_sec:
-            merged_type = prev.type if prev.type == r.type else "mixed"
+            # OCR 末次命中随导弹侧保留：并进来的是击倒段时不能丢（那是唯一的
+            # 落地搜索锚点）；两段都是导弹时取末次命中较晚的那个。
+            anchors = [x for x in (prev.ocr_end_sec, r.ocr_end_sec) if x is not None]
             out[-1] = LabeledTimeRange(
                 start_sec=prev.start_sec,
                 end_sec=max(prev.end_sec, r.end_sec),
-                type=merged_type,
+                type=merged_range_type(prev.type, r.type),
+                ocr_end_sec=max(anchors) if anchors else None,
             )
         else:
             out.append(r)
@@ -266,6 +341,9 @@ def build_clip_plan(
     fixed_duration_fps: float = 60.0,
     fixed_duration_accept_min: float = FIXED_DURATION_ACCEPT_MIN,
     fixed_duration_accept_max: float = FIXED_DURATION_ACCEPT_MAX,
+    beat_bpm: float | None = None,
+    beat_beats: int = 4,
+    beat_base_sec: float | None = None,
 ) -> ClipPlan:
     hit_times = [index.pts_for_frame(f) for f in sorted(hit_frames)]
     kills_before = group_hits_to_kill_intervals(hit_times, max_hit_gap=max_hit_gap)
@@ -304,13 +382,24 @@ def build_clip_plan(
         m_times = [index.pts_for_frame(f) for f in sorted(missile_frames)]
         m_kills_before = group_hits_to_kill_intervals(m_times, max_hit_gap=max_hit_gap)
         m_kills = merge_adjacent_kill_intervals(m_kills_before, gap_sec=merge_gap)
+        # 每个导弹区间的末次 OCR 命中：加垫是 [start - pad_before, end + pad_after]，
+        # 所以 OCR 末次命中 = end（合并后的击杀区间末尾）。记下来给第二阶段当
+        # 落地切镜的搜索锚点（片段末尾会被量化推后，不能当锚点）。
         m_clips = [
-            LabeledTimeRange(start_sec=c.start_sec, end_sec=c.end_sec, type="missile")
-            for c in kill_intervals_to_clip_ranges(
+            LabeledTimeRange(
+                start_sec=r.start_sec,
+                end_sec=r.end_sec,
+                type="missile",
+                ocr_end_sec=c.end_sec,
+            )
+            for c, r in zip(
                 m_kills,
-                video_duration=index.duration_sec,
-                pad_before=missile_pad_before,
-                pad_after=missile_pad_after,
+                kill_intervals_to_clip_ranges(
+                    m_kills,
+                    video_duration=index.duration_sec,
+                    pad_before=missile_pad_before,
+                    pad_after=missile_pad_after,
+                ),
             )
         ]
 
@@ -319,12 +408,86 @@ def build_clip_plan(
     # 去重：正文区间不得越过尾段起点，否则同一段源画面在前段（倍速）与
     # 尾段（原速）各播一次——典型现象是前段刚播完，画面前后倒回重播。
     tail_start = max(0.0, index.duration_sec - TAIL_APPEND_SEC)
+    # 导弹片段越过尾段起点时整段丢弃（理由见 drop_missiles_overlapping_tail）；
+    # 击倒片段仍按原逻辑截到尾段起点。
+    body, tail_dropped_missiles = drop_missiles_overlapping_tail(
+        body, index.duration_sec
+    )
     tail_trimmed_count = sum(1 for r in body if r.end_sec > tail_start)
     trimmed_body = trim_ranges_overlapping_tail(body, index.duration_sec)
     tail_trimmed_sec = sum(r.duration_sec for r in body) - sum(
         r.duration_sec for r in trimmed_body
     )
-    clips = append_video_tail(trimmed_body, index.duration_sec)
+
+    # ---- 节拍量化：把正文补长到拍组整数倍（必须在追加尾段之前）----
+    # 尾段原速播放、不参与约束；量化只作用于正文，且不得越过尾段起点、
+    # 不得让任意两段源区间重叠（否则同一段画面播两遍）。
+    grid = None
+    stats = None
+    speed = None
+    tail_shortened_sec = 0.0
+    if beat_bpm:
+        from .beats import (
+            BeatGrid,
+            QuantizeStats,
+            quantize_isolated,
+            quantize_sequence,
+            resolve_base_sec,
+        )
+
+        grid = BeatGrid(
+            bpm=beat_bpm,
+            beats=beat_beats,
+            base_sec=resolve_base_sec(
+                base_sec=beat_base_sec,
+                fixed_duration_frames=fixed_duration_frames,
+                output_fps=fixed_duration_fps,
+            ),
+        )
+        stats = QuantizeStats()
+        trimmed_body = quantize_sequence(
+            trimmed_body, grid=grid, left_bound=0.0, right_bound=tail_start, stats=stats
+        )
+        speed = grid.speed
+        # 末段补不齐又没有空间：**不从正文截短**（对齐只允许加长），
+        # 改为把尾段起点后移、从没有倍速的尾段里让出空间，让这一段留在倍速段落内。
+        if stats.unfilled and trimmed_body:
+            last = trimmed_body[-1]
+            need = grid.target_sec(last.duration_sec) - last.duration_sec
+            new_tail_start = tail_start + need
+            if new_tail_start < index.duration_sec:
+                tail_shortened_sec = need
+                tail_start = new_tail_start
+                stats = QuantizeStats()
+                trimmed_body = quantize_sequence(
+                    trimmed_body,
+                    grid=grid,
+                    left_bound=0.0,
+                    right_bound=tail_start,
+                    stats=stats,
+                )
+        if missile_prefix and m_clips:
+            # 开头的导弹副本与正文repeat同一段源画面，补长时把正文区间当障碍，
+            # 避免两者扩到互相重叠（那会让同一段画面在成片里播三遍）。
+            # 右边界用视频末尾而不是尾段起点：副本位于片头、不属于正文，
+            # 不受"正文不得越过尾段起点"的约束；卡在尾段起点会让它补不齐
+            # （21s/7.5 拍组），而这段是 BGM 落地对齐的锚点，必须踩在拍上。
+            obstacles = [*trimmed_body, *m_clips]
+            m_clips = [
+                quantize_isolated(
+                    c,
+                    grid=grid,
+                    obstacles=obstacles,
+                    left_bound=0.0,
+                    right_bound=index.duration_sec,
+                    stats=stats,
+                )
+                for c in m_clips
+            ]
+
+    # 尾段长度 = 视频末尾 - 实际尾段起点；量化把起点后移时尾段相应变短
+    tail_sec_used = max(0.0, index.duration_sec - tail_start)
+    clips = append_video_tail(trimmed_body, index.duration_sec, tail_sec=tail_sec_used)
     if missile_prefix and m_clips:
         # 前置的导弹副本保持完整区间（不参与上面的裁剪）：auto-cut 用清单首段的
         # 导弹区间（manifest.missile_span）定位落地切镜，截断会让 BGM 对齐失效。
@@ -341,6 +504,12 @@ def build_clip_plan(
         fixed_duration_normalized=normalized,
         tail_trimmed_segments=tail_trimmed_count,
         tail_trimmed_sec=tail_trimmed_sec,
+        tail_dropped_missiles=tail_dropped_missiles,
+        tail_shortened_sec=tail_shortened_sec,
+        tail_start_sec=tail_start,
+        beat_grid=grid,
+        beat_stats=stats,
+        beat_speed=speed,
     )
 
 
@@ -393,6 +562,7 @@ def save_clip_manifest(
     source_fps: float,
     source_video: Path,
     missile_pad_after: float | None = None,
+    beat_grid: object | None = None,
 ) -> None:
     segments: list[dict] = []
     output_offset = 0.0
@@ -407,7 +577,7 @@ def save_clip_manifest(
         out_start = output_offset
         out_end = output_offset + src_duration
 
-        segments.append({
+        segment: dict = {
             "segment": i + 1,
             "type": clip.type,
             "source": {
@@ -424,7 +594,17 @@ def save_clip_manifest(
                 "start_frame": int(out_start * source_fps),
                 "end_frame": int(out_end * source_fps),
             },
-        })
+        }
+        anchor = getattr(clip, "ocr_end_sec", None)
+        if anchor is not None:
+            # 末次"后自动引爆"OCR 命中：第二阶段据此定位落地切镜。
+            # 不能用片段末尾——节拍量化会把末尾向后推，切镜就被推出窗口。
+            # 存成**输出时间轴**（与 missile_span 同一坐标系）：第二阶段在这个
+            # 成片上按帧号扫描，段内偏移在变速前后一致，所以用 out_start + 段内偏移。
+            segment["missile_ocr_end_sec"] = round(
+                out_start + max(0.0, min(float(anchor) - src_start, src_duration)), 3
+            )
+        segments.append(segment)
         output_offset += src_duration
 
     payload = {
@@ -439,6 +619,15 @@ def save_clip_manifest(
     if missile_pad_after is not None:
         # auto-cut 第二阶段据此确定落地切镜搜索后缀（导弹片段 = 末次 OCR 命中 + 该秒数）
         payload["missile_pad_after_sec"] = round(missile_pad_after, 3)
+    if beat_grid is not None:
+        # 第二阶段据此推导倍速（不再手写常量），并可在缓存配方里体现节拍参数。
+        payload["beat"] = {
+            "bpm": beat_grid.bpm,
+            "beats": beat_grid.beats,
+            "base_sec": beat_grid.base_sec,
+            "quantum_sec": round(beat_grid.quantum_sec, 6),
+            "speed": round(beat_grid.speed, 6),
+        }
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")

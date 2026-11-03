@@ -1,10 +1,38 @@
-"""导弹落地切镜检测：暗角（瞄准镜遥测视图）进出分析 + 帧差精化。
+"""导弹落地切镜检测：找"后自动引爆"文字**消失的第一帧**。
 
-扫描窗口仅限导弹片段末尾的保留后缀（missile_pad_after，OCR 倒计时消失后保留的秒数）
-加一小段预滚：落地切镜必然发生在倒计时文本消失之后（命中/引爆即刻切镜），
-即 [末次 OCR 命中, 片段结尾] 内；全程扫描反而会被飞行视角的瞬时暗角下探
-（如 0914 在 2.1s 处 <0.70 持续 0.4s）触发的假"进入->退出"周期带偏。
-窗口内未检出切镜时回退到导弹片段结尾（BGM 于片段边界进入）。
+## 为什么是这个信号
+
+导弹飞行时画面顶部一直挂着绿色倒计时文字（`00:00:16后自动引爆`），
+落地瞬间切到第三人称视角，这行文字随之消失。所以：
+
+    文字消失的第一帧 == 落地切镜帧
+
+这是**因果同源**的信号，不是代理特征——文字在，导弹就还在飞；文字没，就已经落地切镜了。
+
+## 为什么不再用暗角比 + 帧差
+
+旧实现用"四角/中心亮度比"识别瞄准镜视图，再靠连续 3 帧越过阈值判定退出，
+最后用帧差峰值精化。两个致命问题：
+
+1. **落地后还会连续切好几次镜**（实测 1203 输出里 7.5/9.7/11.6/12.3s 各一次，
+   1204 有五次）。从后往前、或按"任意一次低->高跳变"去找，先撞上的一定是
+   后面那几次切换，而不是落地那一下。
+2. 阈值型状态机在光照变化、烟雾遮挡下会漂移，需要 PERSIST/预滚等一堆补丁。
+
+改为**从锚点正向扫、取第一个"稳定消失"边界**后，落地后切多少次都不影响结果。
+
+## 抗 OCR 抖动
+
+单帧漏检真实存在（1204 实测序列 `T.T.TTTT...T.....`，有孤立漏检帧）。
+因此判据是**连续 `OCR_ABSENT_CONFIRM` 帧无文字**才认定消失，取该连续段的
+**第一帧**作为切点——用"单帧无文字"会在孤立漏检处提前 7 帧误判。
+
+## 窗口
+
+优先锚定**末次 OCR 命中**（清单里的 `missile_ocr_end_sec`），窗口 =
+`[锚点 - LOOKBACK_SEC, 锚点 + pad_after]`。不能用片段末尾：节拍量化只向后
+补长导弹段，末尾被推后 1.8~3.0s，窗口跟着后移（1202/1203/1204 实测如此）。
+没有锚点（老清单）时退回片段末尾，仅扫末尾 `pad_after + LOOKBACK_SEC`。
 """
 
 from __future__ import annotations
@@ -12,20 +40,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-import cv2
-import numpy as np
-
 from ..constants import MISSILE_PAD_AFTER
+from ..detection.missile import detect_missile_text, warmup_missile_ocr
 from ..utils.progress import create_pbar
 from ..video.source import FrameSource
 
-SMALL_W = 240          # 帧差/暗角分析用的下采样宽度
-CORNER_FRAC = 0.12     # 四角取样比例
-COARSE_STEP = 6        # 粗扫步长（60fps 下 = 10Hz）
-PERSIST = 3            # 连续 N 个样本满足才算进入/退出
-ENTER_THRESH = 0.70    # 四角/中心亮度比低于此 -> 进入暗角视图
-EXIT_THRESH = 0.80     # 高于此 -> 离开暗角视图
-PREROLL_SEC = 1.0      # 后缀窗口前预滚：保证窗口起点处于暗角低区、状态机能完成"进入"确认
+# 连续多少帧无文字才认定"文字已消失"：吸收 OCR 单帧漏检（1204 实测有孤立漏检）。
+OCR_ABSENT_CONFIRM = 3
+
+# 锚点前回看多少秒：保证窗口起点落在"文字还在"的区域，才能观察到 T->F 边界。
+LOOKBACK_SEC = 1.5
 
 
 @dataclass(frozen=True)
@@ -34,35 +58,63 @@ class AlignResult:
 
     frame_idx: int
     t_sec: float
-    method: str  # "vignette" | "suffix-end"
+    method: str  # "ocr-vanish" | "suffix-end"
 
 
-def _vignette_ratio(gray: np.ndarray) -> float:
-    h, w = gray.shape
-    ch, cw = max(1, int(h * CORNER_FRAC)), max(1, int(w * CORNER_FRAC))
-    corners = np.concatenate(
-        [
-            gray[:ch, :cw],
-            gray[:ch, -cw:],
-            gray[-ch:, :cw],
-            gray[-ch:, -cw:],
-        ]
-    ).astype(np.float32)
-    center = gray[h // 4: 3 * h // 4, w // 4: 3 * w // 4].astype(np.float32)
-    return float(corners.mean()) / (float(center.mean()) + 1e-3)
+def _resolve_window(
+    *,
+    start_frame: int,
+    end_frame: int,
+    fps: float,
+    suffix_sec: float,
+    anchor_sec: float | None,
+) -> tuple[int, int]:
+    """返回要逐帧 OCR 的 [lo, hi] 帧区间（hi 也是回退点）。"""
+    lookback = int(round(LOOKBACK_SEC * fps))
+    pad = int(round(suffix_sec * fps))
+    if anchor_sec is not None:
+        anchor_frame = int(round(anchor_sec * fps))
+        # 锚点必须落在片段内，否则说明清单与视频不匹配，退回片段末尾
+        if start_frame <= anchor_frame <= end_frame:
+            lo = max(start_frame, anchor_frame - lookback)
+            hi = min(end_frame, anchor_frame + pad)
+            return lo, hi
+    lo = max(start_frame, end_frame - pad - lookback)
+    return lo, end_frame
 
 
-class _LandingScanner:
-    def __init__(self) -> None:
-        self.prev_small: np.ndarray | None = None
+def _scan(
+    video_path: Path,
+    *,
+    lo: int,
+    hi: int,
+    pbar=None,
+) -> tuple[int | None, bool]:
+    """在 [lo, hi] 逐帧 OCR。
 
-    def feed(self, frame: np.ndarray, idx: int) -> float:
-        """推进一帧，返回暗角比。"""
-        scale = SMALL_W / frame.shape[1]
-        small = cv2.resize(frame, (SMALL_W, max(1, int(frame.shape[0] * scale))))
-        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-        self.prev_small = gray
-        return _vignette_ratio(gray)
+    返回 `(切点帧 | None, 是否见过文字)`。
+    判据 = 连续 `OCR_ABSENT_CONFIRM` 帧无文字，取该连续段的**第一帧**。
+    先见过文字才算数；第二个返回值让调用方区分"见过文字但一直到窗口末尾都
+    还在"（真没有切镜）和"整窗都没文字"（锚点不可信，需要放宽重扫）。
+    """
+    last_present: int | None = None
+    absent_run = 0
+    with FrameSource(video_path, None) as src:
+        for idx in range(lo, hi + 1):
+            frame = src.load(idx)
+            if frame is None:
+                break
+            present = detect_missile_text(frame)
+            if pbar:
+                pbar.update(1)
+            if present:
+                last_present = idx
+                absent_run = 0
+                continue
+            absent_run += 1
+            if last_present is not None and absent_run >= OCR_ABSENT_CONFIRM:
+                return last_present + 1, True
+    return None, last_present is not None
 
 
 def detect_missile_landing(
@@ -72,110 +124,54 @@ def detect_missile_landing(
     end_frame: int,
     fps: float,
     suffix_sec: float = MISSILE_PAD_AFTER,
+    anchor_sec: float | None = None,
     show_progress: bool = True,
 ) -> AlignResult:
-    """在导弹片段 [start_frame, end_frame] 的末尾后缀内寻找落地切镜帧。
+    """在导弹落地窗口内找"后自动引爆"文字消失的第一帧。
 
-    扫描窗口 = [end - (suffix_sec + PREROLL_SEC), end]：
-    主信号：暗角比自暗角低区（瞄准镜视图）恢复到常态的瞬间（退出点），
-    再以窗口内逐帧帧差峰值定位硬切帧；
-    窗口内未出现完整暗角周期（含极少数落地不切镜的情况）时，
-    回退到导弹片段结尾帧。
+    `anchor_sec` 是末次 OCR 命中时刻（片段所在视频的时间轴）。落地切镜必然
+    发生在这之后，窗口取 `[锚点 - LOOKBACK_SEC, 锚点 + suffix_sec]`。
+
+    锚点不可信（整窗都没有文字）时**放宽到整个导弹片段再扫一次**——
+    老清单没有锚点字段，只有这种全段扫描才能定位；新清单有锚点，窗口很短。
+    仍找不到稳定的消失边界时回退到窗口末尾（BGM 于片段边界进入）。
     """
-    lo_frame = max(start_frame, end_frame - int(round((suffix_sec + PREROLL_SEC) * fps)))
-    scanner = _LandingScanner()
-    n_samples = max(0, (end_frame - lo_frame) // COARSE_STEP + 1)
-    pbar = create_pbar(n_samples, desc="导弹切镜扫描") if show_progress else None
+    lo, hi = _resolve_window(
+        start_frame=start_frame,
+        end_frame=end_frame,
+        fps=fps,
+        suffix_sec=suffix_sec,
+        anchor_sec=anchor_sec,
+    )
 
     def _fallback() -> AlignResult:
-        return AlignResult(frame_idx=end_frame, t_sec=end_frame / fps, method="suffix-end")
+        return AlignResult(frame_idx=hi, t_sec=hi / fps, method="suffix-end")
 
-    enter_idx: int | None = None
-    candidate: int | None = None
-    state_hi: list[bool] = []  # 暗角比连续高于 EXIT 的样本滑窗
+    if hi <= lo:
+        return _fallback()
 
-    with FrameSource(video_path, None) as src:
-        for idx in range(lo_frame, end_frame + 1, COARSE_STEP):
-            frame = src.load(idx)
-            if frame is None:
-                break
-            ratio = scanner.feed(frame, idx)
-            if pbar:
-                pbar.update(1)
+    warmup_missile_ocr()
+    pbar = create_pbar(hi - lo + 1, desc="导弹文字扫描") if show_progress else None
 
-            if enter_idx is None:
-                if ratio < ENTER_THRESH:
-                    if candidate is None:
-                        candidate = idx  # 潜在进入点（待确认）
-                else:
-                    candidate = None
-                if candidate is not None and (idx - candidate) >= (PERSIST - 1) * COARSE_STEP:
-                    enter_idx = candidate
-                    state_hi = []
-            else:
-                state_hi.append(ratio > EXIT_THRESH)
-                if len(state_hi) > PERSIST:
-                    state_hi.pop(0)
-                if len(state_hi) == PERSIST and all(state_hi):
-                    coarse_exit = idx - (PERSIST - 1) * COARSE_STEP
-                    if pbar:
-                        pbar.close()
-                    return _refine_exit(
-                        video_path,
-                        enter_idx=enter_idx,
-                        coarse_exit=coarse_exit,
-                        fps=fps,
-                        method="vignette",
-                    )
-            # 已进入暗角但本样本仍低于 EXIT：保持等待
+    cut_frame, saw_text = _scan(video_path, lo=lo, hi=hi, pbar=pbar)
+
+    if cut_frame is None and not saw_text and lo > start_frame:
+        # 锚点窗口内根本没见到文字：锚点可能偏后/不可信。放宽到整个导弹片段
+        # 再扫一次（老清单没有锚点字段，只有这条路能定位）。
+        # 注意：若窗口内见过文字、只是一直到末尾都还在，说明这期真的没有
+        # 文字消失（极少数落地不切镜），此时不要放宽——否则会扫到片段外的画面。
+        if pbar:
+            pbar.close()
+        pbar = (
+            create_pbar(hi - start_frame + 1, desc="导弹文字全段扫描")
+            if show_progress
+            else None
+        )
+        cut_frame, _ = _scan(video_path, lo=start_frame, hi=hi, pbar=pbar)
+
     if pbar:
         pbar.close()
 
-    # 进入暗角后到窗口结束都未恢复，或全程未进入暗角：回退导弹片段结尾
-    return _fallback()
-
-
-def _refine_exit(
-    video_path: Path,
-    *,
-    enter_idx: int,
-    coarse_exit: int,
-    fps: float,
-    method: str,
-) -> AlignResult:
-    """在粗扫退出窗口内逐帧计算帧差，取最大帧差帧作为切镜点。
-
-    暗角比在切镜前会因低空明亮地形逐渐变浅，比率阈值定位不到硬切；
-    而硬切（遥测视图 -> 地面视野）是窗口内最大的整帧突变。
-    """
-    lo = max(enter_idx + COARSE_STEP, coarse_exit - 60)
-    hi = coarse_exit + 30
-    scanner = _LandingScanner()
-    best_idx = -1
-    best_diff = -1.0
-    with FrameSource(video_path, None) as src:
-        for idx in range(lo, hi + 1):
-            frame = src.load(idx)
-            if frame is None:
-                break
-            scale = SMALL_W / frame.shape[1]
-            small = cv2.resize(frame, (SMALL_W, max(1, int(frame.shape[0] * scale))))
-            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-            if scanner.prev_small is not None:
-                diff = float(
-                    np.abs(gray.astype(np.int16) - scanner.prev_small.astype(np.int16)).mean()
-                )
-                if diff > best_diff:
-                    best_diff = diff
-                    best_idx = idx
-            scanner.prev_small = gray
-    if best_idx < 0:
-        best_idx = coarse_exit
-    return AlignResult(frame_idx=best_idx, t_sec=best_idx / fps, method=method)
-
-
-def _frame_ratio(frame: np.ndarray) -> float:
-    scale = SMALL_W / frame.shape[1]
-    small = cv2.resize(frame, (SMALL_W, max(1, int(frame.shape[0] * scale))))
-    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-    return _vignette_ratio(gray)
+    if cut_frame is None:
+        return _fallback()
+    return AlignResult(frame_idx=cut_frame, t_sec=cut_frame / fps, method="ocr-vanish")

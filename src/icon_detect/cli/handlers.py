@@ -9,6 +9,7 @@ import cv2
 
 from icon_detect.constants import (
     CLIPS_DIR,
+    DEFAULT_BEATS,
     DEFAULT_CLS_THRESH,
     DEFAULT_MATCH_THRESH,
     DEFAULT_TEMPLATE_BIN,
@@ -414,6 +415,9 @@ def _process_clip_video(
         fixed_duration_frames=args.fixed_duration_frames,
         fixed_duration_accept_min=args.fixed_duration_min,
         fixed_duration_accept_max=args.fixed_duration_max,
+        beat_bpm=getattr(args, "bpm", None) or None,
+        beat_beats=getattr(args, "beats", DEFAULT_BEATS),
+        beat_base_sec=getattr(args, "beat_base", None),
     )
 
 
@@ -438,22 +442,42 @@ def _accel_requested(args: argparse.Namespace) -> bool | None:
     return None
 
 
-def _stage_recipe() -> str:
-    """主流程第二阶段的配方标记：取 plan_autocut 的默认参数，避免多处硬编码。
+def _stage_recipe(vo: VideoOutput) -> str:
+    """主流程第二阶段的配方标记。
 
-    主流程调用 run_autocut 时不覆盖 speed/cut_value/fade_sec，
-    因此这里必须与 plan_autocut 的签名默认值保持同源。
+    倍速现在由清单里的节拍参数推导（见 autocut.manifest.ManifestInfo.beat_*），
+    所以配方必须按视频算：同一批不同视频的 bpm/base 可能不同。没有节拍信息
+    的老清单一律用 DEFAULT_SPEED，与 plan_autocut 的回退保持一致。
+
+    cut_value / fade_sec 仍取 plan_autocut 的签名默认值——主流程不覆盖它们，
+    用 inspect 取默认值可避免改了默认值而比对仍用旧值。
     """
     import inspect
 
-    from icon_detect.autocut.pipeline import plan_autocut
+    from icon_detect.autocut.manifest import load_manifest
+    from icon_detect.autocut.pipeline import DEFAULT_SPEED, plan_autocut
     from icon_detect.montage.layout import autocut_recipe_tag
 
     sig = inspect.signature(plan_autocut).parameters
+    speed = None
+    bpm = beats = base_sec = None
+    if vo.manifest.is_file():
+        try:
+            m = load_manifest(vo.clip, vo.manifest)
+            speed = m.beat_speed
+            bpm, beats, base_sec = m.beat_bpm, m.beat_beats, m.beat_base_sec
+        except Exception:  # noqa: BLE001 - 清单坏了按无节拍处理，交给渲染阶段报错
+            speed = None
+    if speed is None:
+        speed = DEFAULT_SPEED
+        bpm = beats = base_sec = None
     return autocut_recipe_tag(
-        speed=sig["speed"].default,
+        speed=speed,
         cut_value=sig["cut_value"].default,
         fade_sec=sig["fade_sec"].default,
+        bpm=bpm,
+        beats=beats,
+        base_sec=base_sec,
     )
 
 
@@ -479,7 +503,7 @@ def _run_autocut_stage(
     if not DEFAULT_BGM.is_file():
         print(f"警告: 未找到 BGM ({DEFAULT_BGM})，跳过自动剪辑")
         return None
-    if autocut_cached(vo, recipe=_stage_recipe(), force=force):
+    if autocut_cached(vo, recipe=_stage_recipe(vo), force=force):
         print(f"[缓存] BGM 成片已存在且渲染配方一致，跳过合成: {vo.cut.name}")
         return vo.cut
     if vo.cut.is_file():
@@ -568,7 +592,9 @@ def _print_output_tree(vo: VideoOutput) -> None:
         ("战局统计", vo.stats),
         ("候选封面", vo.root / "cover_candidates" / "scan_summary.json"),
     ):
-        mark = "✓" if p.exists() else "×"
+        # 只用 ASCII 标记：Windows 终端常是 GBK，✓/× 会抛 UnicodeEncodeError
+        # （曾让整批任务在收尾打印处崩掉，前面的产物虽已正常写出）。
+        mark = "OK" if p.exists() else "--"
         name = "cover_candidates/" if label == "候选封面" else p.name
         print(f"  [{mark}] {label}: {name}")
 

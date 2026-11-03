@@ -6,6 +6,8 @@ import argparse
 from pathlib import Path
 
 from icon_detect.constants import (
+    DEFAULT_BEATS,
+    DEFAULT_BPM,
     DEFAULT_CLS_THRESH,
     DEFAULT_FIXED_DURATION_FRAMES,
     DEFAULT_MATCH_THRESH,
@@ -146,6 +148,28 @@ def _add_clip_common_args(parser: argparse.ArgumentParser) -> None:
         default=FIXED_DURATION_ACCEPT_MAX,
         metavar="SEC",
         help=f"自然时长高于此值不执行固定时长调整（默认 {FIXED_DURATION_ACCEPT_MAX}s）",
+    )
+    parser.add_argument(
+        "--bpm",
+        type=float,
+        default=DEFAULT_BPM,
+        metavar="N",
+        help=f"BGM 实际速度（拍/分），据此推导精确倍速并把片段补长到整拍组；"
+        f"默认 {DEFAULT_BPM:g}（127bpm 母带按 0.98 倍速播放）。传 0 关闭节拍量化",
+    )
+    parser.add_argument(
+        "--beats",
+        type=int,
+        default=DEFAULT_BEATS,
+        metavar="N",
+        help=f"一个拍组的拍数，受约束的最小单位（默认 {DEFAULT_BEATS} 拍）",
+    )
+    parser.add_argument(
+        "--beat-base",
+        type=float,
+        default=None,
+        metavar="SEC",
+        help="一个拍组对应的源片段长度（秒）；缺省取 --fixed-duration-frames/--output-fps",
     )
 
 
@@ -338,12 +362,20 @@ def build_parser() -> argparse.ArgumentParser:
     _add_clip_common_args(cb)
     cb.set_defaults(func=cmd_clip_batch)
 
-    ac = sub.add_parser("auto-cut", help="自动剪辑（前段 1.45x + 尾部按钮截断）并合成 BGM")
+    ac = sub.add_parser(
+        "auto-cut", help="自动剪辑（前段按 BPM 拍组变速 + 尾部按钮截断）并合成 BGM"
+    )
     ac.add_argument("--video", type=Path, required=True, help="输入视频（clip 产物，需同名 JSON 清单）")
     ac.add_argument("-o", "--output", type=Path, default=None, help="输出路径（默认 <video>_bgm.mp4）")
     ac.add_argument("--bgm", type=Path, default=None, help="BGM 音频（默认 data/bgm.wav；传 none 可禁用）")
     ac.add_argument("--json", type=Path, default=None, help="同名清单 JSON 路径（默认与视频同名 .json）")
-    ac.add_argument("--speed", type=float, default=1.45, help="前段播放倍速（默认 1.45）")
+    ac.add_argument(
+        "--speed",
+        type=float,
+        default=None,
+        help="前段播放倍速；缺省采用清单 beat 段由 BPM 推导的精确值，"
+        "老清单无节拍信息时回退 1.45。显式指定会覆盖推导值",
+    )
     ac.add_argument(
         "--cut-value",
         type=int,

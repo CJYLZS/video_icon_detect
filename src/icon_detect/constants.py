@@ -47,6 +47,12 @@ FIXED_DURATION_ACCEPT_MAX = 3.0
 # 固定时长模式默认开启：168 帧 = 2.8s @ 60fps（配合默认 --output-fps 60）
 DEFAULT_FIXED_DURATION_FRAMES = 168
 
+# ---- 节拍（BPM 量化）----
+# BGM 实际速度：母带 127bpm，按 0.98 倍速播放 -> 127*0.98 = 124.46 bpm。
+# 一个拍组 4 拍 = 1.928330s（输出时间轴），配 2.8s 源长度即得倍速 1.452033。
+DEFAULT_BPM = 124.46
+DEFAULT_BEATS = 4
+
 # ---- 导弹检测 ----
 MISSILE_ROI_X1 = 0.40
 MISSILE_ROI_X2 = 0.60
