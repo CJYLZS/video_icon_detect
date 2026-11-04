@@ -45,8 +45,13 @@ from ..detection.missile import detect_missile_text, warmup_missile_ocr
 from ..utils.progress import create_pbar
 from ..video.source import FrameSource
 
-# 连续多少帧无文字才认定"文字已消失"：吸收 OCR 单帧漏检（1204 实测有孤立漏检）。
-OCR_ABSENT_CONFIRM = 3
+# 连续多少帧无文字才认定"文字已消失"：吸收 OCR 漏检（1204 实测有孤立漏检）。
+# 取 8：11 月 + 12 月全部导弹片段实测，**段内**最长连续漏检是 5 帧
+# （1113 在帧 647 漏 4 帧、1119 漏 4 帧、1125 漏 2 帧、1129 漏 5 帧，
+# 都还没到最后一次真消失，就触发了 3 帧判据，切点提前 4~13 帧）。
+# 提到 8 之后这些漏检全部吃掉，切点一律落在 last_present + 1。
+# 别往下调：3 帧在真实素材上会让 BGM 早进 0.07~0.68s。
+OCR_ABSENT_CONFIRM = 8
 
 # 锚点前回看多少秒：保证窗口起点落在"文字还在"的区域，才能观察到 T->F 边界。
 LOOKBACK_SEC = 1.5

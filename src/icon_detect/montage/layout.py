@@ -24,7 +24,8 @@ from pathlib import Path
 #   v2: 片段长度按 BPM 拍组量化 + 倍速由 BPM 推导，成拍节奏与 v1 不同
 #   v3: 落地切镜窗口锚定末次导弹 OCR（missile_ocr_end_sec），不再随量化补长后移
 #   v4: 落地切镜判据改为“后自动引爆”文字消失的第一帧（去掉暗角比状态机 + 帧差精化）
-AUTOCUT_RECIPE_VERSION = 4
+#   v5: 与尾段重叠的导弹片段，片头副本也一并丢弃（此前只丢正文那份，片头仍重复播放）
+AUTOCUT_RECIPE_VERSION = 5
 
 # 内嵌标记的前缀，便于从 comment 里辨识（用户自己写的 comment 不会被误判）
 _RECIPE_PREFIX = "autocut-v"

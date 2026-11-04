@@ -215,6 +215,11 @@ def run_clip(
                 f"      （与尾段重叠的 {plan.tail_trimmed_segments} 段已截到尾段起点，"
                 f"避免重复播放 {plan.tail_trimmed_sec:.2f}s）"
             )
+        if plan.tail_dropped_missiles:
+            print(
+                f"      （与尾段重叠的 {plan.tail_dropped_missiles} 段导弹已整段丢弃，"
+                "片头副本同样丢弃，避免重复播放）"
+            )
         if plan.beat_summary_line:
             print(f"      {plan.beat_summary_line}")
         if plan.clip_merged_count:

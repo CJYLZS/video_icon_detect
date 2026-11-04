@@ -309,17 +309,15 @@ class TestTailBeatInteraction:
         return build_clip_plan(hit_frames or [], _fake_index(self.DUR, self.FPS), **kw)
 
     def test_missile_overlapping_tail_is_dropped_not_trimmed(self) -> None:
-        """规则 1：导弹越过尾段起点时整段丢弃，正文里不再留半截导弹。"""
+        """规则 1：导弹越过尾段起点时整段丢弃，正文与片头副本都不留。"""
         plan = self._plan(
             missile_frames=_hit_frames(285, 296, self.FPS),
             missile_pad_before=7.0,
             missile_pad_after=4.0,
         )
-        assert plan.tail_dropped_missiles == 1
-        body_missiles = [c for c in plan.clips if c.type == "missile"]
-        # 只剩片头副本（完整区间），正文那份已丢弃
-        assert len(body_missiles) == 1
-        assert body_missiles[0].duration_sec == pytest.approx(21.0)
+        # 正文一份 + 片头副本一份，都是同一段越界区间，各丢一次
+        assert plan.tail_dropped_missiles == 2
+        assert [c.type for c in plan.clips if c.type == "missile"] == []
 
     def test_no_truncation_only_growth(self) -> None:
         """规则 2：量化只加长，绝不产生比原区间更短的输出。"""
@@ -936,6 +934,20 @@ class TestMissileLandingOcrVanish:
         result, _ = self._run(presence, anchor_sec=600 / 60.0)
         assert result.frame_idx == 620, "被单帧漏检带偏了"
 
+    def test_multi_frame_dropout_does_not_cut_early(self) -> None:
+        """段内连续漏检最多 5 帧（1113/1119/1125/1129 实测），不能当消失。
+
+        1113 真实序列：文字一直在，帧 647 连续漏 4 帧后又回来，直到 708 才真消失。
+        判据若只有 3 帧，切点会落在 648——比真值早 61 帧，BGM 早进 0.68s。
+        """
+        presence = {i: True for i in range(560, 900)}
+        for i in range(647, 651):  # 连续 4 帧漏检
+            presence[i] = False
+        for i in range(708, 900):  # 真正的消失点
+            presence[i] = False
+        result, _ = self._run(presence, anchor_sec=708 / 60.0)
+        assert result.frame_idx == 708, "被段内连续漏检带偏了"
+
     def test_requires_seeing_text_first(self) -> None:
         """整个窗口都没文字 -> 不判切点，回退到窗口末尾。"""
         result, _ = self._run({}, anchor_sec=600 / 60.0)
@@ -1004,28 +1016,33 @@ class TestTailOverlapDedup:
         hit_frames = kw.pop("hit_frames", [])
         return build_clip_plan(hit_frames, _fake_index(self.DUR, self.FPS), **kw)
 
-    def test_missile_covering_tail_is_dropped_but_prefix_kept(self) -> None:
-        """导弹越过尾段起点：正文那份整段丢弃，片头副本保留。
+    def test_missile_covering_tail_drops_prefix_copy_too(self) -> None:
+        """导弹越过尾段起点：正文与片头副本一起丢，不留重复播放。
 
-        导弹的看点是落地那一下，截到 19s 基本没内容，所以不截而是整段丢；
-        内容不会丢——片头副本仍在，同时它也是 auto-cut 的落地对齐锚点。
+        片头副本是同一段源画面的另一份拷贝，它一样会跨过尾段起点，
+        只丢正文那份的话，片头播完、尾段原速又播一次（实测 1113：正文丢了，
+        片头副本仍跨 1.316s）。
         """
         plan = self._plan(
             missile_frames=_hit_frames(285, 296, self.FPS),
             missile_pad_before=7.0,
             missile_pad_after=4.0,
         )
-        # 只剩片头副本 + 尾段，正文里的那份被丢掉
-        assert [c.type for c in plan.clips] == ["missile", "tail"]
-        assert plan.tail_dropped_missiles == 1
+        assert [c.type for c in plan.clips] == ["tail"]
+        assert plan.tail_dropped_missiles == 2
 
-        prefix = plan.clips[0]
-        # 开头副本保持完整：auto-cut 用清单首段区间找导弹落地切镜
-        assert prefix.start_sec == 278.0
-        assert prefix.end_sec == 299.0
-
-        tail = plan.clips[1]
+        tail = plan.clips[0]
         assert (tail.start_sec, tail.end_sec) == (self.TAIL_START, self.DUR)
+
+    def test_prefix_kept_when_it_stays_inside_body(self) -> None:
+        """不越界的片头副本照旧保留（auto-cut 靠它找落地切镜）。"""
+        plan = self._plan(
+            missile_frames=_hit_frames(200, 211, self.FPS),
+            missile_pad_before=7.0,
+            missile_pad_after=4.0,
+        )
+        assert [c.type for c in plan.clips] == ["missile", "missile", "tail"]
+        assert plan.tail_dropped_missiles == 0
 
     def test_no_overlap_keeps_original_segments(self) -> None:
         """不重叠时规划结果与修复前完全一致（导弹开头副本 + 原位片段 + 尾段）。"""
@@ -1065,8 +1082,8 @@ class TestTailOverlapDedup:
         assert [c.type for c in plan.clips] == ["tail"]
         assert plan.tail_trimmed_segments == 1
 
-    def test_manifest_stays_contiguous_and_keeps_prefix_span(self, tmp_root: Path) -> None:
-        """auto-cut 的分切点=尾段输出起点；首段导弹区间仍为完整区间。"""
+    def test_manifest_stays_contiguous_when_prefix_dropped(self, tmp_root: Path) -> None:
+        """片头副本也丢弃后，清单仍连续，且不再有导弹段可当落地锚点。"""
         from icon_detect.autocut.manifest import load_manifest
         from icon_detect.montage.planner import build_clip_plan, save_clip_manifest
 
@@ -1086,9 +1103,8 @@ class TestTailOverlapDedup:
         )
 
         info = load_manifest(video, manifest)
-        assert info.missile_span == pytest.approx((0.0, 21.0), abs=0.05)
-        # 正文里那份已被丢弃，只有片头副本 21s -> 尾段起点 = 21.0
-        assert info.tail_start_sec == pytest.approx(21.0, abs=0.05)
+        assert info.missile_span is None  # 无导弹段 -> BGM 从头进入
+        assert info.tail_start_sec == pytest.approx(0.0, abs=0.05)
 
         data = json.loads(manifest.read_text(encoding="utf-8"))
         prev_end = 0.0

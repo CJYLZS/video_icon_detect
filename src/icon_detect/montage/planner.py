@@ -259,8 +259,10 @@ def drop_missiles_overlapping_tail(
     因此这里一并按导弹处理：那种重叠基本只来自"导弹落地正好打出击倒图标"，
     图标就在导弹段的画面里，不需要为它单独留一段。
 
-    内容不会丢：开头的**前置导弹副本**来自 m_clips，不参与这里，仍会在片头
-    以倍速播一次（同时承担 auto-cut 的落地对齐锚点）。
+    内容不会丢：片头那份是**前置导弹副本**（来自 m_clips），它在不越界时仍会
+    以倍速播一次（同时承担 auto-cut 的落地对齐锚点）；一旦它也越过尾段起点，
+    就和正文那份一样整段丢弃——否则同一段画面在片头与尾段各播一次，与正文
+    重复播放的毛病完全相同（实测 1113：正文已丢，片头副本仍跨 1.316s）。
 
     返回 (保留下来的区间, 丢弃个数)。
     """
@@ -413,6 +415,12 @@ def build_clip_plan(
     body, tail_dropped_missiles = drop_missiles_overlapping_tail(
         body, index.duration_sec
     )
+    # 前置导弹副本是同一段源画面的另一份拷贝，同样受尾段去重约束：
+    # 它越过尾段起点时，片头播一次、尾段原速又播一次，重复和正文那份一模一样。
+    # 只丢正文那一份会留下这个尾巴（实测 1113：正文丢掉了，片头副本仍跨 1.316s）。
+    if missile_prefix and m_clips:
+        m_clips, prefix_dropped = drop_missiles_overlapping_tail(m_clips, index.duration_sec)
+        tail_dropped_missiles += prefix_dropped
     tail_trimmed_count = sum(1 for r in body if r.end_sec > tail_start)
     trimmed_body = trim_ranges_overlapping_tail(body, index.duration_sec)
     tail_trimmed_sec = sum(r.duration_sec for r in body) - sum(
@@ -532,6 +540,7 @@ def save_ranges_json(path: Path, plan: ClipPlan, *, merge_gap: float) -> None:
             "fixed_duration_normalized": plan.fixed_duration_normalized,
             "tail_overlap_trimmed_segments": plan.tail_trimmed_segments,
             "tail_overlap_trimmed_sec": round(plan.tail_trimmed_sec, 3),
+            "tail_overlap_dropped_missiles": plan.tail_dropped_missiles,
             "merge_gap_sec": merge_gap,
             "note": "icon_events 为 UI 图标连续时段，间隔<merge_gap 的相邻段会合并，不等于真实击倒次数",
             "knockdown_events": plan.icon_event_count,
