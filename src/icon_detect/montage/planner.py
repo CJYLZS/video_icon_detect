@@ -13,6 +13,9 @@ from ..constants import (
     TAIL_APPEND_SEC,
 )
 from ..video.index import VideoPtsIndex
+# 借来的垫片类型（见 montage/beats.py）。它不是一个独立事件：紧跟在前一段之后
+# 播放、源区间紧贴后一段的开头，记账时不算成一段集锦。
+from .beats import LEAD_TYPE
 
 
 @dataclass(frozen=True)
@@ -54,6 +57,7 @@ class ClipPlan:
     beat_grid: object | None = None  # 节拍网格（montage.beats.BeatGrid），未量化时为 None
     beat_stats: object | None = None  # 量化统计（montage.beats.QuantizeStats）
     beat_speed: float | None = None  # 由 BPM 推导出的精确倍速（第二阶段直接使用）
+    beat_pad: str | None = None  # 补长策略（montage.beats.PAD_POLICIES），未量化时为 None
 
     @property
     def beat_summary_line(self) -> str | None:
@@ -83,7 +87,8 @@ class ClipPlan:
 
     @property
     def clip_count(self) -> int:
-        return len(self.clips)
+        """集锦段数。借来的垫片不算独立一段（它是前一段补长的一部分）。"""
+        return sum(1 for c in self.clips if c.type != LEAD_TYPE)
 
     @property
     def kill_merged_count(self) -> int:
@@ -346,6 +351,7 @@ def build_clip_plan(
     beat_bpm: float | None = None,
     beat_beats: int = 4,
     beat_base_sec: float | None = None,
+    beat_pad: str = "borrow",
 ) -> ClipPlan:
     hit_times = [index.pts_for_frame(f) for f in sorted(hit_frames)]
     kills_before = group_hits_to_kill_intervals(hit_times, max_hit_gap=max_hit_gap)
@@ -429,7 +435,8 @@ def build_clip_plan(
 
     # ---- 节拍量化：把正文补长到拍组整数倍（必须在追加尾段之前）----
     # 尾段原速播放、不参与约束；量化只作用于正文，且不得越过尾段起点、
-    # 不得让任意两段源区间重叠（否则同一段画面播两遍）。
+    # 不得让任意两段源区间重叠（否则同一段画面播两遍）。默认借"下一段起点
+    # 之前的那一截"（补长变成下一击的铺垫），策略见 montage/beats.py 的 PAD_POLICIES。
     grid = None
     stats = None
     speed = None
@@ -453,14 +460,22 @@ def build_clip_plan(
             ),
         )
         stats = QuantizeStats()
+        # 重试时从这份"未量化"的副本重跑，避免把已经插进去的垫片当成新片段
+        pre_quant = trimmed_body
         trimmed_body = quantize_sequence(
-            trimmed_body, grid=grid, left_bound=0.0, right_bound=tail_start, stats=stats
+            pre_quant,
+            grid=grid,
+            left_bound=0.0,
+            right_bound=tail_start,
+            stats=stats,
+            policy=beat_pad,
         )
         speed = grid.speed
-        # 末段补不齐又没有空间：**不从正文截短**（对齐只允许加长），
+        # 末段借不到（没有下一段）：**不从正文截短**（对齐只允许加长），
         # 改为把尾段起点后移、从没有倍速的尾段里让出空间，让这一段留在倍速段落内。
+        # need 用"当前长度离下一个拍点的差"算。
         if stats.unfilled and trimmed_body:
-            last = trimmed_body[-1]
+            last = next(c for c in reversed(trimmed_body) if c.type != LEAD_TYPE)
             need = grid.target_sec(last.duration_sec) - last.duration_sec
             new_tail_start = tail_start + need
             if new_tail_start < index.duration_sec:
@@ -468,29 +483,41 @@ def build_clip_plan(
                 tail_start = new_tail_start
                 stats = QuantizeStats()
                 trimmed_body = quantize_sequence(
-                    trimmed_body,
+                    pre_quant,
                     grid=grid,
                     left_bound=0.0,
                     right_bound=tail_start,
                     stats=stats,
+                    policy=beat_pad,
                 )
         if missile_prefix and m_clips:
-            # 开头的导弹副本与正文repeat同一段源画面，补长时把正文区间当障碍，
+            # 开头的导弹副本与正文重复同一段源画面，补长时把正文区间当障碍，
             # 避免两者扩到互相重叠（那会让同一段画面在成片里播三遍）。
             # 右边界用视频末尾而不是尾段起点：副本位于片头、不属于正文，
             # 不受"正文不得越过尾段起点"的约束；卡在尾段起点会让它补不齐
             # （21s/7.5 拍组），而这段是 BGM 落地对齐的锚点，必须踩在拍上。
+            # 补长方向按**播放序**：副本（可能不止一份）之后是正文第一段，所以
+            # 借的是"正文第一段起点之前"那一截；按源时间找邻居会借到片尾结算界面
+            # （1115 实测：0.8s 胜利战绩被剪进片头，见 beats.quantize_isolated）。
             obstacles = [*trimmed_body, *m_clips]
+            successors = [
+                (m_clips[i + 1].start_sec if i + 1 < len(m_clips)
+                 else (trimmed_body[0].start_sec if trimmed_body else None))
+                for i in range(len(m_clips))
+            ]
             m_clips = [
-                quantize_isolated(
+                piece
+                for c, nxt in zip(m_clips, successors)
+                for piece in quantize_isolated(
                     c,
                     grid=grid,
                     obstacles=obstacles,
                     left_bound=0.0,
                     right_bound=index.duration_sec,
                     stats=stats,
+                    policy=beat_pad,
+                    next_start=nxt,
                 )
-                for c in m_clips
             ]
 
     # 尾段长度 = 视频末尾 - 实际尾段起点；量化把起点后移时尾段相应变短
@@ -499,7 +526,10 @@ def build_clip_plan(
     if missile_prefix and m_clips:
         # 前置的导弹副本保持完整区间（不参与上面的裁剪）：auto-cut 用清单首段的
         # 导弹区间（manifest.missile_span）定位落地切镜，截断会让 BGM 对齐失效。
-        clips = sorted(m_clips, key=lambda r: r.start_sec) + clips
+        # **不要再按源时间排序**：借来的垫片源区间在下一段之前、可能比副本本身还
+        # 靠前（1115：垫片 50.6s、副本 423.7s），排序会把它挪到片头最前面；
+        # m_clips 已经是播放序（副本 + 紧跟其后的垫片）。
+        clips = m_clips + clips
     return ClipPlan(
         hit_frames=sorted(hit_frames),
         kills_before_merge=kills_before,
@@ -518,6 +548,7 @@ def build_clip_plan(
         beat_grid=grid,
         beat_stats=stats,
         beat_speed=speed,
+        beat_pad=beat_pad if grid is not None else None,
     )
 
 
@@ -572,6 +603,7 @@ def save_clip_manifest(
     source_video: Path,
     missile_pad_after: float | None = None,
     beat_grid: object | None = None,
+    beat_pad: str | None = None,
 ) -> None:
     segments: list[dict] = []
     output_offset = 0.0
@@ -637,6 +669,10 @@ def save_clip_manifest(
             "quantum_sec": round(beat_grid.quantum_sec, 6),
             "speed": round(beat_grid.speed, 6),
         }
+        if beat_pad is not None:
+            # 补长策略（borrow / tail）：只作留痕与对照，
+            # 第二阶段不读它；换成另一套策略重跑时靠它区分两版成片。
+            payload["beat"]["pad"] = beat_pad
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")

@@ -1,10 +1,12 @@
 """用 11 月真实清单验证节拍量化的可行性（数据驱动回归）。
 
-这些用例直接读 `F:\video_edit\final_backup\2026.11` 的清单，素材盘不存在时自动跳过
+这些用例直接读 `F:\\video_edit\\final_backup\\2026.11` 的清单，素材盘不存在时自动跳过
 （仓库本身不含素材）。它们锁的是"真实数据上算法成立"这个结论，不是合成用例：
-  - 每段量化后都是 base_sec 整数倍 => 输出边界精确落在拍组上；
-  - 任意两段源区间不重叠；
-  - 不越过尾段起点、不出现负起点。
+  - 每个"单元"（本段 + 借来的垫片）都是 base_sec 整数倍 => 输出边界精确落在拍组上；
+  - 借来的垫片紧贴下一段起点（播放上连续），且不与任何已用画面重叠；
+  - 不越过尾段起点、不出现负起点；
+  - 补长只加长不缩短（总量不减少）；
+  - 两种策略下本段自身起止都不动；默认 borrow 在真实数据上确实触发借补。
 """
 
 from __future__ import annotations
@@ -15,7 +17,12 @@ from pathlib import Path
 
 import pytest
 
-from icon_detect.montage.beats import BeatGrid, QuantizeStats, quantize_sequence
+from icon_detect.montage.beats import (
+    LEAD_TYPE,
+    BeatGrid,
+    QuantizeStats,
+    quantize_sequence,
+)
 from icon_detect.montage.planner import LabeledTimeRange
 
 BACKUP = Path(r"F:\video_edit\final_backup\2026.11")
@@ -37,6 +44,11 @@ def _manifests() -> list[Path]:
         if m.is_file():
             out.append(m)
     return out
+
+
+def _natural_manifests() -> list[Path]:
+    """还没有 `beat` 段的清单：1101-1107（用途最直接）。"""
+    return [p for p in _manifests() if "beat" not in json.loads(p.read_text(encoding="utf-8"))]
 
 
 def _body_ranges(path: Path) -> tuple[list[LabeledTimeRange], float, float]:
@@ -97,42 +109,64 @@ def _body_ranges(path: Path) -> tuple[list[LabeledTimeRange], float, float]:
 GRID = BeatGrid(bpm=127 * 0.98, beats=4, base_sec=2.8)
 
 
+def _units(out: list) -> list[tuple[LabeledTimeRange, list]]:
+    units: list[tuple[LabeledTimeRange, list]] = []
+    for r in out:
+        if r.type == LEAD_TYPE:
+            units[-1][1].append(r)
+        else:
+            units.append((r, []))
+    return units
+
+
+def _unit_duration(unit: tuple[LabeledTimeRange, list]) -> float:
+    body, leads = unit
+    return body.duration_sec + sum(x.duration_sec for x in leads)
+
+
+def _spans(out: list) -> list[tuple[float, float]]:
+    spans = [(b.start_sec, b.end_sec) for b, _ in _units(out)]
+    spans += [(x.start_sec, x.end_sec) for _, leads in _units(out) for x in leads]
+    return sorted(spans)
+
+
 class TestNovemberRealData:
     def test_manifests_present(self) -> None:
         """素材盘在的情况下必须有 30 份清单，否则下面的用例等于空跑。"""
         assert len(_manifests()) >= 30
 
-    def test_every_segment_lands_on_grid(self) -> None:
-        """全部 30 期、1223 个正文片段：量化后每段都是 base_sec 整数倍。"""
+    def test_every_unit_lands_on_grid(self) -> None:
+        """全部 30 期：量化后每个单元（含借来的垫片）都是 base_sec 整数倍。"""
         total = 0
         for path in _manifests():
             ranges, tail_start, _ = _body_ranges(path)
             out = quantize_sequence(
                 ranges, grid=GRID, left_bound=0.0, right_bound=tail_start
             )
-            for r in out:
-                assert GRID.is_aligned(r.duration_sec), (
-                    f"{path.parent.name}: {r} 未对齐 "
-                    f"(d={r.duration_sec:.6f}, k={r.duration_sec / GRID.base_sec:.6f})"
+            for unit in _units(out):
+                dur = _unit_duration(unit)
+                assert GRID.is_aligned(dur), (
+                    f"{path.parent.name}: {unit[0]} 单元未对齐 "
+                    f"(d={dur:.6f}, k={dur / GRID.base_sec:.6f})"
                 )
             total += len(out)
         assert total > 1000, f"正文片段数异常偏少: {total}"
 
     def test_no_overlap_after_quantize(self) -> None:
-        """量化不得让任意两段源区间重叠（否则同一段画面播两遍）。"""
+        """量化不得让任何两段播放用的源区间重叠（否则同一段画面播两遍）。"""
         for path in _manifests():
             ranges, tail_start, _ = _body_ranges(path)
             out = quantize_sequence(
                 ranges, grid=GRID, left_bound=0.0, right_bound=tail_start
             )
-            for a, b in zip(out, out[1:]):
-                assert b.start_sec >= a.end_sec - 1e-6, (
-                    f"{path.parent.name}: {a} 与 {b} 重叠 "
-                    f"{a.end_sec - b.start_sec:.6f}s"
+            spans = _spans(out)
+            for a, b in zip(spans, spans[1:]):
+                assert b[0] >= a[1] - 1e-6, (
+                    f"{path.parent.name}: {a} 与 {b} 重叠 {a[1] - b[0]:.6f}s"
                 )
 
     def test_stays_inside_bounds(self) -> None:
-        """正文不得越过尾段起点，也不得出现负起点。"""
+        """正文与垫片都不得越过尾段起点，也不得出现负起点。"""
         for path in _manifests():
             ranges, tail_start, _ = _body_ranges(path)
             out = quantize_sequence(
@@ -158,41 +192,80 @@ class TestNovemberRealData:
         # 末段补不齐是允许的（会被并入尾段），但不能出现"丢了却没统计"的情况
         assert stats.unfilled <= len(_manifests()), f"待并入尾段的段数异常: {stats.unfilled}"
 
-    def test_start_never_moves(self) -> None:
-        """量化后每段的起点必须与原起点一致——这是"击杀在段内位置一致"的前提。
+    @pytest.mark.parametrize("policy", ["borrow", "tail"])
+    def test_body_start_never_moves(self, policy: str) -> None:
+        """两种策略都不动本段的起点（借补也一样：起点=击杀位置，不能漂）。"""
+        for path in _manifests():
+            ranges, tail_start, _ = _body_ranges(path)
+            out = quantize_sequence(
+                ranges,
+                grid=GRID,
+                left_bound=0.0,
+                right_bound=tail_start,
+                policy=policy,
+            )
+            originals = {round(r.start_sec, 6) for r in ranges}
+            for body, _ in _units(out):
+                assert round(body.start_sec, 6) in originals, (
+                    f"{path.parent.name}: 起点被移动 {body.start_sec:.6f}（{policy}）"
+                )
 
-        只允许向后补 / 合并 / 尾部截短，起点一律不改。
+    def test_borrow_never_adds_or_drops_a_segment(self) -> None:
+        """借补只是"在本段之后多切一刀"，不新增/不吞掉任何一段集锦。
+
+        段数只应因合并而减少：`len(正文段) == len(原区间) - 合并次数`。
+        这也是"多出来的时长记在前一段名下、不影响下一段"的量化表达。
         """
+        for path in _natural_manifests():
+            ranges, tail_start, _ = _body_ranges(path)
+            stats = QuantizeStats()
+            out = quantize_sequence(
+                ranges,
+                grid=GRID,
+                left_bound=0.0,
+                right_bound=tail_start,
+                stats=stats,
+            )
+            bodies = [r for r in out if r.type != LEAD_TYPE]
+            assert len(bodies) == len(ranges) - stats.merged, (
+                f"{path.parent.name}: 正文段数 {len(bodies)} != "
+                f"原区间 {len(ranges)} - 合并 {stats.merged}"
+            )
+
+    def test_borrowed_spans_sit_right_before_next_start(self) -> None:
+        """借来的垫片必须紧贴下一段起点：这是"补长变成下一击铺垫"的实现前提。"""
+        units = borrowed = 0
+        for path in _natural_manifests():
+            ranges, tail_start, _ = _body_ranges(path)
+            out = quantize_sequence(
+                ranges, grid=GRID, left_bound=0.0, right_bound=tail_start
+            )
+            grouped = _units(out)
+            for (body, leads), nxt in zip(grouped, grouped[1:]):
+                for lead in leads:
+                    borrowed += 1
+                    assert abs(lead.end_sec - nxt[0].start_sec) < 1e-3, (
+                        f"{path.parent.name}: 垫片没有贴住下一段起点 "
+                        f"{lead.end_sec:.3f} != {nxt[0].start_sec:.3f}"
+                    )
+                    assert lead.start_sec >= body.end_sec - 1e-6, (
+                        f"{path.parent.name}: 垫片与本段重叠 {body} / {lead}"
+                    )
+            units += len(grouped)
+        assert borrowed > 20, f"未量化清单上借补次数异常偏少: {borrowed}"
+
+    def test_quantize_never_shrinks_total_duration(self) -> None:
+        """量化只加长：总时长不会比自然区间之和更短（不许为了对齐砍内容）。"""
         for path in _manifests():
             ranges, tail_start, _ = _body_ranges(path)
             out = quantize_sequence(
                 ranges, grid=GRID, left_bound=0.0, right_bound=tail_start
             )
-            # 合并会把后一段并进来，所以逐段起点必须能对上某个原区间起点
-            originals = {round(r.start_sec, 6) for r in ranges}
-            for r in out:
-                assert round(r.start_sec, 6) in originals, (
-                    f"{path.parent.name}: 起点被移动 {r.start_sec:.6f} "
-                    f"(原起点集合不含该值)"
-                )
-
-    def test_end_never_moves_backwards(self) -> None:
-        """终点只允许向后延（补长）或原地不动；唯一例外是末尾截短的段。"""
-        for path in _manifests():
-            ranges, tail_start, _ = _body_ranges(path)
-            stats = QuantizeStats()
-            out = quantize_sequence(
-                ranges, grid=GRID, left_bound=0.0, right_bound=tail_start, stats=stats
+            natural = sum(r.duration_sec for r in ranges)
+            quantized = sum(_unit_duration(u) for u in _units(out))
+            assert quantized >= natural - 1e-6, (
+                f"{path.parent.name}: 量化后反而变短 {natural:.3f} -> {quantized:.3f}"
             )
-            # 末尾截短至多影响最后一段
-            shrink = 0
-            for r in out:
-                match = [o for o in ranges if round(o.start_sec, 6) == round(r.start_sec, 6)]
-                assert match, f"{path.parent.name}: 起点异常 {r.start_sec}"
-                original_end = max(o.end_sec for o in match)
-                if r.end_sec < original_end - 1e-6:
-                    shrink += 1
-            assert shrink <= 1, f"{path.parent.name}: 有 {shrink} 段终点回缩（应只有末尾截短）"
 
     def test_old_speed_would_drift_but_derived_speed_does_not(self) -> None:
         """对比旧常量 1.45 与推导倍速：前者每段累积偏移，后者精确为 0。"""
@@ -203,14 +276,14 @@ class TestNovemberRealData:
         )
         # 量化后段长都是拍组整数倍，用推导倍速的累计边界必然精确落在拍组上
         acc = 0.0
-        for r in out:
-            acc += r.duration_sec / GRID.speed
+        for unit in _units(out):
+            acc += _unit_duration(unit) / GRID.speed
             k = acc / GRID.quantum_sec
             assert abs(k - round(k)) < 1e-6
 
         # 同样的段长若用旧的 1.45 倍速，每段会差 0.0014 个拍组并持续累积
         acc_old = 0.0
-        for r in out:
-            acc_old += r.duration_sec / 1.45
+        for unit in _units(out):
+            acc_old += _unit_duration(unit) / 1.45
         k_old = acc_old / GRID.quantum_sec
         assert abs(k_old - round(k_old)) > 1e-3, "旧倍速理应产生可见偏移"

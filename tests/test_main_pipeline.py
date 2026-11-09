@@ -222,6 +222,56 @@ class TestStageRecipeSource:
         tag = _stage_recipe(self._vo(tmp_path, None))
         assert f"speed={DEFAULT_SPEED:g}" in tag
 
+    def test_pad_direction_enters_recipe(self, tmp_path) -> None:
+        """补长策略进配方标记：清单 beat.pad 优先，缺失时用命令行值；都没有就不写。"""
+        from icon_detect.cli.handlers import _stage_recipe
+
+        beat = {"bpm": 124.46, "beats": 4, "base_sec": 2.8, "speed": 1.452033}
+        vo = self._vo(tmp_path / "manifest_pad", {"segments": [], "beat": {**beat, "pad": "tail"}})
+        assert "pad=tail" in _stage_recipe(vo)
+
+        vo2 = self._vo(tmp_path / "cli_pad", {"segments": [], "beat": dict(beat)})
+        assert "pad=borrow" in _stage_recipe(vo2, pad="borrow")
+
+        vo3 = self._vo(tmp_path / "no_pad", {"segments": [], "beat": dict(beat)})
+        assert "pad=" not in _stage_recipe(vo3)
+
+    def test_beat_pad_round_trips_through_manifest(self, tmp_path) -> None:
+        """save_clip_manifest 写 beat.pad，load_manifest 原样读回（老清单为 None）。"""
+        from icon_detect.autocut.manifest import load_manifest
+        from icon_detect.montage.beats import BeatGrid
+        from icon_detect.montage.planner import LabeledTimeRange, save_clip_manifest
+
+        class _Index:
+            duration_sec = 100.0
+
+            def frame_for_pts(self, pts: float) -> int:
+                return int(pts * 60)
+
+        video = tmp_path / "1201.mp4"
+        video.write_bytes(b"\x00")
+        manifest = tmp_path / "1201.json"
+        save_clip_manifest(
+            manifest,
+            [LabeledTimeRange(10.0, 12.8, "knockdown")],
+            _Index(),
+            source_fps=60.0,
+            source_video=video,
+            beat_grid=BeatGrid(bpm=124.46, beats=4, base_sec=2.8),
+            beat_pad="borrow",
+        )
+        assert load_manifest(video, manifest).beat_pad == "borrow"
+
+        save_clip_manifest(
+            manifest,
+            [LabeledTimeRange(10.0, 12.8, "knockdown")],
+            _Index(),
+            source_fps=60.0,
+            source_video=video,
+            beat_grid=BeatGrid(bpm=124.46, beats=4, base_sec=2.8),
+        )
+        assert load_manifest(video, manifest).beat_pad is None
+
 
 class TestAccelRequested:
     @staticmethod
@@ -335,7 +385,7 @@ class TestTailBeatInteraction:
             assert abs(k - round(k)) < 1e-4 and round(k) >= 1
 
     def test_last_segment_shortens_tail_instead_of_truncating(self) -> None:
-        """规则 3：末段补不齐且无空间 -> 尾段起点后移，让出空间给倍速段。"""
+        """规则 3：末段借不到（没有下一段）-> 尾段起点后移，让出空间给倍速段。"""
         plan = self._plan(
             hit_frames=[_hit_frames(281, 282, self.FPS)[0]],
             pad_before=2.0,
@@ -368,6 +418,100 @@ class TestTailBeatInteraction:
         assert plan.tail_shortened_sec < g.base_sec
         tail = [c for c in plan.clips if c.type == "tail"][0]
         assert tail.duration_sec > 0
+
+    def test_middle_segment_borrows_instead_of_padding_tail(self) -> None:
+        """有下一段时一律借"下一段起点之前的那一截"：本段结尾不动、尾段也不动。"""
+        from icon_detect.montage.beats import LEAD_TYPE
+
+        plan = self._plan(
+            hit_frames=[
+                *_hit_frames(100, 102, self.FPS),  # 98.0~101.5（3.5s）-> 要补 2.1s
+                _hit_frames(200, 201)[0],  # 单帧 -> 归一到 198.0~200.8（正好 2.8s）
+            ],
+            pad_before=2.0,
+            pad_after=0.5,
+        )
+        body = [c for c in plan.clips if c.type != "tail"]
+        leads = [c for c in body if c.type == LEAD_TYPE]
+        assert len(leads) == 1
+        # 补的是第二段起点之前那 2.1s（195.9~198.0），不是本段结尾之后的 2.1s
+        assert leads[0].start_sec == pytest.approx(195.9)
+        assert leads[0].end_sec == pytest.approx(198.0)
+        assert body[0].end_sec == pytest.approx(101.5)  # 本段结尾没被推后
+        assert plan.tail_shortened_sec == pytest.approx(0.0)
+        assert plan.beat_stats.borrowed == 1
+        # 垫片不算一段集锦：2 段正文 + 1 段尾段
+        assert plan.clip_count == 3
+        assert len(plan.clips) == 4
+
+    def test_missile_prefix_borrows_before_the_first_clip(self) -> None:
+        """片头导弹副本的补长借"正文第一段起点之前"那一截，不能借到片尾去。
+
+        副本在源时间的末尾（导弹通常落在片尾），播放却在正文之前。按源时间找空档
+        会一路找到视频末尾，把结算界面剪进片头（1115 实测 0.8s 胜利战绩），
+        所以补长方向必须按播放序。
+        """
+        from icon_detect.montage.beats import LEAD_TYPE
+
+        plan = self._plan(
+            hit_frames=_hit_frames(100, 101, self.FPS),  # 正文在片头
+            missile_frames=_hit_frames(250, 255, self.FPS),  # 导弹在片尾之前
+            missile_pad_before=7.0,
+            missile_pad_after=4.0,
+        )
+        body = [c for c in plan.clips if c.type != "tail"]
+        # 片头副本 + 它的垫片排在最前，然后是正文（含原位那份导弹）
+        assert [c.type for c in body] == ["missile", LEAD_TYPE, "knockdown", "missile"]
+        prefix, lead, first_body = body[0], body[1], body[2]
+        # 垫片紧贴正文第一段起点（播放上无缝），不是视频末尾那一截
+        assert lead.end_sec == pytest.approx(first_body.start_sec)
+        assert lead.start_sec == pytest.approx(first_body.start_sec - 1.8)
+        assert lead.start_sec < 200.0
+        # 副本 + 垫片 = 整数拍组
+        assert plan.beat_grid.is_aligned(prefix.duration_sec + lead.duration_sec)
+
+    def test_manifest_lists_lead_as_its_own_segment(self, tmp_path) -> None:
+        """借来的垫片源区间不连续，清单里必须单独成段，输出偏移仍要连续。
+
+        第二阶段（auto-cut）按清单的输出时间轴定位尾段与落地切镜，偏移错一点
+        BGM 就对不上，所以这里锁住"段数 +1、偏移不错位"。
+        """
+        import json
+
+        from icon_detect.montage.beats import LEAD_TYPE
+        from icon_detect.montage.planner import build_clip_plan, save_clip_manifest
+
+        plan = build_clip_plan(
+            [*_hit_frames(100, 102, self.FPS), _hit_frames(200, 201)[0]],
+            _fake_index(self.DUR, self.FPS),
+            pad_before=2.0,
+            pad_after=0.5,
+            fixed_duration_frames=168,
+            fixed_duration_fps=self.FPS,
+            beat_bpm=127 * 0.98,
+        )
+        video = tmp_path / "clip.mp4"
+        video.write_bytes(b"\x00")
+        manifest = tmp_path / "clip.json"
+        save_clip_manifest(
+            manifest,
+            plan.clips,
+            _fake_index(self.DUR, self.FPS),
+            source_fps=self.FPS,
+            source_video=video,
+            beat_grid=plan.beat_grid,
+            beat_pad=plan.beat_pad,
+        )
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+        types = [s["type"] for s in payload["segments"]]
+        assert types == ["knockdown", LEAD_TYPE, "knockdown", "tail"]
+        prev_end = 0.0
+        for seg in payload["segments"]:
+            assert seg["output"]["start_sec"] == pytest.approx(prev_end, abs=1e-3)
+            prev_end = seg["output"]["end_sec"]
+        assert payload["output_duration_sec"] == pytest.approx(
+            sum(c.duration_sec for c in plan.clips), abs=1e-3
+        )
 
 
 class TestOutputTreeEncoding:

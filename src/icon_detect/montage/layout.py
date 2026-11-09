@@ -25,7 +25,9 @@ from pathlib import Path
 #   v3: 落地切镜窗口锚定末次导弹 OCR（missile_ocr_end_sec），不再随量化补长后移
 #   v4: 落地切镜判据改为“后自动引爆”文字消失的第一帧（去掉暗角比状态机 + 帧差精化）
 #   v5: 与尾段重叠的导弹片段，片头副本也一并丢弃（此前只丢正文那份，片头仍重复播放）
-AUTOCUT_RECIPE_VERSION = 5
+#   v6: 补长方向改为"向前补"（head_merge，未发布）
+#   v7: 补长改为借"下一段起点之前的一截"（borrow），片段内容与 v1~v6 不同
+AUTOCUT_RECIPE_VERSION = 7
 
 # 内嵌标记的前缀，便于从 comment 里辨识（用户自己写的 comment 不会被误判）
 _RECIPE_PREFIX = "autocut-v"
@@ -76,6 +78,7 @@ def autocut_recipe_tag(
     bpm: float | None = None,
     beats: int | None = None,
     base_sec: float | None = None,
+    pad: str | None = None,
 ) -> str:
     """当前渲染配方标记：版本号 + 影响成片内容的关键参数。
 
@@ -85,12 +88,15 @@ def autocut_recipe_tag(
 
     节拍参数（bpm/beats/base）也要进标记：它们决定第一阶段的片段长度量化，
     speed 只是三条参数的推导结果，单看 speed 无法区分"换了 BPM 但倍速碰巧相同"。
+    补长策略（pad）同理会改变第一阶段片段内容，一并进标记。
     """
     parts = [f"{_RECIPE_PREFIX}{AUTOCUT_RECIPE_VERSION}", f"speed={speed:g}"]
     if bpm is not None and beats is not None and base_sec is not None:
         parts.append(f"bpm={bpm:g}")
         parts.append(f"beats={beats:d}")
         parts.append(f"base={base_sec:g}")
+    if pad:
+        parts.append(f"pad={pad}")
     parts.append(f"cut={cut_value:d}")
     parts.append(f"fade={fade_sec:g}")
     return ";".join(parts)

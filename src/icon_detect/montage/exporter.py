@@ -155,6 +155,7 @@ def run_clip(
     beat_bpm: float | None = None,
     beat_beats: int = 4,
     beat_base_sec: float | None = None,
+    beat_pad: str = "borrow",
 ) -> ClipPlan:
     if show_progress:
         mode_tag = "检测" if not enable_missile else "击倒 + 导弹检测"
@@ -192,6 +193,7 @@ def run_clip(
         beat_bpm=beat_bpm,
         beat_beats=beat_beats,
         beat_base_sec=beat_base_sec,
+        beat_pad=beat_pad,
     )
 
     if show_progress:
@@ -244,6 +246,7 @@ def run_clip(
         source_video=config.video,
         missile_pad_after=missile_pad_after if enable_missile else None,
         beat_grid=plan.beat_grid,
+        beat_pad=plan.beat_pad,
     )
     if show_progress:
         print(f"      片段清单: {manifest_path}")

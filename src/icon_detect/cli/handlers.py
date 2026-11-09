@@ -31,6 +31,7 @@ from icon_detect.detection.roi import (
     detect_roi_rect,
 )
 from icon_detect.autocut.render import resolve_gpu_mode
+from icon_detect.montage.beats import DEFAULT_PAD_POLICY
 from icon_detect.montage.exporter import run_clip
 from icon_detect.montage.layout import (
     VideoOutput,
@@ -418,6 +419,7 @@ def _process_clip_video(
         beat_bpm=getattr(args, "bpm", None) or None,
         beat_beats=getattr(args, "beats", DEFAULT_BEATS),
         beat_base_sec=getattr(args, "beat_base", None),
+        beat_pad=getattr(args, "beat_pad", DEFAULT_PAD_POLICY),
     )
 
 
@@ -442,12 +444,16 @@ def _accel_requested(args: argparse.Namespace) -> bool | None:
     return None
 
 
-def _stage_recipe(vo: VideoOutput) -> str:
+def _stage_recipe(vo: VideoOutput, *, pad: str | None = None) -> str:
     """主流程第二阶段的配方标记。
 
     倍速现在由清单里的节拍参数推导（见 autocut.manifest.ManifestInfo.beat_*），
     所以配方必须按视频算：同一批不同视频的 bpm/base 可能不同。没有节拍信息
     的老清单一律用 DEFAULT_SPEED，与 plan_autocut 的回退保持一致。
+
+    补长策略（pad）也进标记：它决定补进来的画面是"下一段开头那截"还是"本段
+    结尾之后那截"，成片内容随之不同，切换策略后第二阶段必须重做。清单里的
+    beat.pad 是权威（重跑第一阶段时会写进去），没有时就取本次命令行的值。
 
     cut_value / fade_sec 仍取 plan_autocut 的签名默认值——主流程不覆盖它们，
     用 inspect 取默认值可避免改了默认值而比对仍用旧值。
@@ -461,11 +467,13 @@ def _stage_recipe(vo: VideoOutput) -> str:
     sig = inspect.signature(plan_autocut).parameters
     speed = None
     bpm = beats = base_sec = None
+    manifest_pad = None
     if vo.manifest.is_file():
         try:
             m = load_manifest(vo.clip, vo.manifest)
             speed = m.beat_speed
             bpm, beats, base_sec = m.beat_bpm, m.beat_beats, m.beat_base_sec
+            manifest_pad = m.beat_pad
         except Exception:  # noqa: BLE001 - 清单坏了按无节拍处理，交给渲染阶段报错
             speed = None
     if speed is None:
@@ -478,6 +486,7 @@ def _stage_recipe(vo: VideoOutput) -> str:
         bpm=bpm,
         beats=beats,
         base_sec=base_sec,
+        pad=manifest_pad or pad,
     )
 
 
@@ -488,6 +497,7 @@ def _run_autocut_stage(
     accel: bool | None = None,
     show_progress: bool = True,
     enabled: bool = True,
+    pad: str | None = None,
 ) -> Path | None:
     """第二阶段：对第一阶段成片执行 auto-cut + BGM 合成，返回成片路径或 None。
 
@@ -503,7 +513,7 @@ def _run_autocut_stage(
     if not DEFAULT_BGM.is_file():
         print(f"警告: 未找到 BGM ({DEFAULT_BGM})，跳过自动剪辑")
         return None
-    if autocut_cached(vo, recipe=_stage_recipe(vo), force=force):
+    if autocut_cached(vo, recipe=_stage_recipe(vo, pad=pad), force=force):
         print(f"[缓存] BGM 成片已存在且渲染配方一致，跳过合成: {vo.cut.name}")
         return vo.cut
     if vo.cut.is_file():
@@ -639,6 +649,7 @@ def cmd_clip(args: argparse.Namespace) -> None:
         accel=accel,
         show_progress=not args.no_progress,
         enabled=not args.no_autocut,
+        pad=getattr(args, "beat_pad", None),
     )
     _ensure_stats_txt(vo, force=args.force, show_progress=not args.no_progress)
     _run_cover_candidates_stage(args, vo)
@@ -724,6 +735,7 @@ def cmd_clip_batch(args: argparse.Namespace) -> None:
             accel=accel,
             show_progress=show_progress,
             enabled=autocut_enabled,
+            pad=getattr(args, "beat_pad", None),
         ) is not None:
             cut_ready += 1
         _ensure_stats_txt(vo, force=args.force, show_progress=show_progress)

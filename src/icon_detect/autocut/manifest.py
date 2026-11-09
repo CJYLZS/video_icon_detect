@@ -35,6 +35,7 @@ class ManifestInfo:
     beat_bpm: float | None = None
     beat_beats: int | None = None
     beat_base_sec: float | None = None
+    beat_pad: str | None = None  # 第一阶段补长策略（borrow / tail）
 
 
 def probe_media_info(video_path: Path) -> MediaInfo:
@@ -183,6 +184,13 @@ def load_manifest(video_path: Path, json_path: Path | None = None) -> ManifestIn
         except (KeyError, TypeError, ValueError):
             pass
 
+    # 补长策略：只留在清单里供追溯，第二阶段不据此改滤镜；缺失/非法即为 None。
+    beat_pad: str | None = None
+    if isinstance(raw_beat, dict):
+        raw_pad_name = raw_beat.get("pad")
+        if isinstance(raw_pad_name, str) and raw_pad_name.strip():
+            beat_pad = raw_pad_name.strip()
+
     return ManifestInfo(
         path=json_path,
         tail_start_sec=tail_start,
@@ -193,4 +201,5 @@ def load_manifest(video_path: Path, json_path: Path | None = None) -> ManifestIn
         beat_bpm=beat_bpm,
         beat_beats=beat_beats,
         beat_base_sec=beat_base_sec,
+        beat_pad=beat_pad,
     )

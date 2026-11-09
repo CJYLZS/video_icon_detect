@@ -2,9 +2,12 @@
 
 这些用例锁住的核心不变量：
 1. 倍速由 BPM 精确推导，不是手写常量；
-2. 量化后每段源长度都是 base_sec 的整数倍（=> 输出长度是拍组整数倍）；
-3. 补长只吃相邻片段之间的空隙，量化后任意两段源区间不重叠；
-4. 补长不越过尾段起点 / 视频开头。
+2. 量化后每段"单元"（本段 + 借来的垫片）的源长度是 base_sec 的整数倍
+   （=> 输出长度是拍组整数倍）；
+3. 默认（borrow）借"下一段起点之前的那一截"接在本段之后：本段自身起止不动，
+   借来的垫片紧贴下一段起点；空档不够借就并入下一段（可连锁）；
+   `tail` 保留旧行为（直接把补长接在本段结尾后面）做回滚；
+4. 补长用到的源区间互不重叠，也不越过尾段起点 / 视频开头 / 不越过下一段起点。
 """
 
 from __future__ import annotations
@@ -12,6 +15,8 @@ from __future__ import annotations
 import pytest
 
 from icon_detect.montage.beats import (
+    LEAD_TYPE,
+    PAD_POLICIES,
     BeatGrid,
     QuantizeStats,
     quantize_isolated,
@@ -23,6 +28,24 @@ from icon_detect.montage.planner import LabeledTimeRange
 
 def _r(start: float, end: float, type_: str = "knockdown") -> LabeledTimeRange:
     return LabeledTimeRange(start, end, type_)
+
+
+def _units(out: list) -> list[tuple[LabeledTimeRange, list]]:
+    """按"单元"分组：本段 + 紧跟其后的借来垫片（可能没有）。"""
+    units: list[tuple[LabeledTimeRange, list]] = []
+    for r in out:
+        if r.type == LEAD_TYPE:
+            units[-1][1].append(r)
+        else:
+            units.append((r, []))
+    return units
+
+
+def _unit_spans(out: list) -> list[tuple[float, float]]:
+    """所有实际播放的源区间，按源时间排序。"""
+    spans = [(b.start_sec, b.end_sec) for b, _ in _units(out)]
+    spans += [(x.start_sec, x.end_sec) for _, leads in _units(out) for x in leads]
+    return sorted(spans)
 
 
 class TestSpeedDerivation:
@@ -85,123 +108,193 @@ class TestResolveBaseSec:
         ) == pytest.approx(2.8)
 
 
-class TestQuantizeSequence:
+class TestBorrowPolicy:
+    """默认策略：借"下一段起点之前的那一截"接在本段之后。"""
+
     def setup_method(self) -> None:
         self.grid = BeatGrid(bpm=124.46, beats=4, base_sec=2.8)
 
-    def test_aligned_segments_untouched(self) -> None:
-        rs = [_r(0.0, 2.8), _r(10.0, 12.8)]
-        out = quantize_sequence(rs, grid=self.grid, right_bound=100.0)
-        assert out == rs
-
-    def test_pads_forward_when_room(self) -> None:
-        """默认方向：向后补，起点不动（击杀瞬间在段内偏移不变）。"""
+    def test_borrows_the_span_right_before_the_next_segment(self) -> None:
+        """4.9s 要补 0.7s：借的是 39.3~40.0（下一段起点前的一截），不是 14.9~15.6。"""
         rs = [_r(10.0, 14.9), _r(40.0, 42.8)]
-        out = quantize_sequence(rs, grid=self.grid, right_bound=100.0)
-        assert out[0].start_sec == 10.0
-        assert out[0].end_sec == pytest.approx(15.6)
-        assert self.grid.is_aligned(out[0].duration_sec)
-
-    def test_pads_backward_when_no_forward_room(self) -> None:
-        """向后空间不足时并入下一段，而不是向前扩。
-
-        起点是硬约束：向前扩会让同类击杀在段内的位置不一致。
-        """
-        rs = [_r(10.0, 14.9), _r(15.2, 18.0)]
         stats = QuantizeStats()
         out = quantize_sequence(rs, grid=self.grid, right_bound=100.0, stats=stats)
-        assert stats.merged == 1
-        assert out[0].start_sec == pytest.approx(10.0)  # 起点未动
-        assert out[0].end_sec >= 18.0  # 覆盖了被并入的下一段
-        assert self.grid.is_aligned(out[0].duration_sec)
+        assert [r.type for r in out] == ["knockdown", LEAD_TYPE, "knockdown"]
+        body, lead, nxt = out
+        assert body.start_sec == pytest.approx(10.0)  # 本段起止不动
+        assert body.end_sec == pytest.approx(14.9)
+        assert lead.start_sec == pytest.approx(39.3)
+        assert lead.end_sec == pytest.approx(40.0)  # 紧贴下一段起点
+        assert nxt.start_sec == pytest.approx(40.0)  # 下一段自己不动
+        assert stats.borrowed == 1
+        assert stats.added_sec == pytest.approx(0.7)
+        assert stats.padded_tail == 0
 
-    def test_never_pads_forward(self) -> None:
-        """任何情况下起点都不前移（含前后都有空间的情形）。"""
-        rs = [_r(10.0, 14.9), _r(40.0, 42.8)]
-        out = quantize_sequence(rs, grid=self.grid, left_bound=0.0, right_bound=100.0)
-        assert out[0].start_sec == pytest.approx(10.0)
-        assert out[0].end_sec == pytest.approx(15.6)
-        assert out[1].start_sec == pytest.approx(40.0)
+    def test_next_segment_is_left_completely_untouched(self) -> None:
+        """借补只往本段之后加垫片：本段与下一段的源区间、长度都不变。
 
-    def test_never_truncates_at_the_end(self) -> None:
-        """最后一段且后面无空间：**不截短**，保持原长并标记 unfilled。
-
-        对齐只允许加长；这一段的处理权交给 build_clip_plan（后移尾段起点让空间）。
+        这正是这个改法的关键——补出来的时长记在前一段名下，所以下一段仍然是
+        整数拍组、起点仍落在拍组边界上，击杀在段内的位置（2.0s / 71%）也不变。
         """
-        rs = [_r(10.0, 21.0)]  # 11.0s -> 目标 11.2，但右边界只到 21.0
-        stats = QuantizeStats()
-        out = quantize_sequence(
-            rs, grid=self.grid, left_bound=0.0, right_bound=21.0, stats=stats
-        )
+        rs = [_r(10.0, 14.9), _r(40.0, 44.9), _r(60.0, 62.8)]
+        out = quantize_sequence(rs, grid=self.grid, right_bound=100.0)
+        bodies = [(r.start_sec, r.end_sec) for r in out if r.type != LEAD_TYPE]
+        assert bodies == [(10.0, 14.9), (40.0, 44.9), (60.0, 62.8)]
+        # 垫片分别记在前两段名下，且紧贴各自下一段的起点
+        leads = [(r.start_sec, r.end_sec) for r in out if r.type == LEAD_TYPE]
+        assert leads == [pytest.approx((39.3, 40.0)), pytest.approx((59.3, 60.0))]
+
+    def test_borrowed_span_never_moves_the_body(self) -> None:
+        """击杀在段内的位置不变（起点不动），补出来的时长全在段尾之后。"""
+        rs = [_r(10.0, 21.0), _r(50.0, 52.8)]  # 11.0s -> 11.2s，借 0.2s
+        out = quantize_sequence(rs, grid=self.grid, right_bound=100.0)
         assert out[0].start_sec == pytest.approx(10.0)
-        assert out[0].end_sec == pytest.approx(21.0)  # 一点没截
-        assert stats.unfilled == 1
-        assert stats.padded_end == 0
+        assert out[0].end_sec == pytest.approx(21.0)
+        assert out[1].start_sec == pytest.approx(49.8)
+        assert out[1].end_sec == pytest.approx(50.0)
 
-    def test_never_truncates_isolated(self) -> None:
-        """前置副本同样不截短：补不齐就原样返回并标记。"""
-        from icon_detect.montage.beats import quantize_isolated
-
-        prefix = _r(10.0, 21.0, "missile")
+    def test_merged_unit_borrows_after_the_merge(self) -> None:
+        """空档不够借时先并下一段；并完还差就继续借再下一段开头的那一截。"""
+        rs = [_r(10.0, 14.9), _r(15.2, 18.0), _r(40.0, 42.8)]
         stats = QuantizeStats()
-        out = quantize_isolated(
-            prefix,
-            grid=self.grid,
-            obstacles=[prefix, _r(21.5, 25.0)],
-            left_bound=0.0,
-            right_bound=21.0,
-            stats=stats,
-        )
-        assert out.start_sec == pytest.approx(10.0)
-        assert out.end_sec == pytest.approx(21.0)
-        assert stats.unfilled == 1
+        out = quantize_sequence(rs, grid=self.grid, right_bound=100.0, stats=stats)
+        # 10.0~18.0 = 8.0s -> 8.4s：并段后差 0.4s，借 39.6~40.0
+        assert stats.merged == 1
+        assert stats.borrowed == 1
+        assert len(out) == 3  # 合并后的段 + 垫片 + 40~42.8
+        assert out[0].start_sec == pytest.approx(10.0)
+        assert out[0].end_sec == pytest.approx(18.0)
+        assert out[1].start_sec == pytest.approx(39.6)
+        assert out[1].end_sec == pytest.approx(40.0)
 
-    def test_headroom_present_is_still_not_used(self) -> None:
-        """前面有充裕空隙也不用：只向后。"""
-        rs = [_r(50.0, 54.9)]
-        out = quantize_sequence(rs, grid=self.grid, left_bound=0.0, right_bound=100.0)
-        assert out[0].start_sec == pytest.approx(50.0)
-        assert out[0].end_sec == pytest.approx(55.6)
-
-    def test_merges_repeatedly_when_needed(self) -> None:
-        """连续多段空隙都不足时，逐段并入直到补得齐。"""
+    def test_merges_through_dense_kills(self) -> None:
+        """连续密集击杀：借不到就一路并段，直到某一段能借到。"""
         rs = [_r(10.0, 12.0), _r(12.1, 13.0), _r(13.1, 14.0), _r(30.0, 32.8)]
         stats = QuantizeStats()
         out = quantize_sequence(rs, grid=self.grid, right_bound=100.0, stats=stats)
         assert stats.merged >= 2
-        assert out[0].start_sec == pytest.approx(10.0)
-        for r in out:
-            assert self.grid.is_aligned(r.duration_sec)
-        for a, b in zip(out, out[1:]):
-            assert b.start_sec >= a.end_sec - 1e-9
+        assert stats.unfilled == 0
+        for body, leads in _units(out):
+            dur = body.duration_sec + sum(x.duration_sec for x in leads)
+            assert self.grid.is_aligned(dur)
 
-    def test_merges_when_no_room_at_all(self) -> None:
-        """前后空隙窄到补不齐一个拍组时合并，避免越界或重叠。"""
-        rs = [_r(0.0, 12.0), _r(12.1, 13.0), _r(30.0, 32.8)]
+    def test_last_segment_cannot_borrow(self) -> None:
+        """末段后面没有下一段：借不到 -> 不截短、保持原长并标记 unfilled。"""
+        rs = [_r(10.0, 21.0)]  # 11.0s -> 11.2s，但没有下一段可借
         stats = QuantizeStats()
         out = quantize_sequence(
-            rs, grid=self.grid, left_bound=0.0, right_bound=100.0, stats=stats
+            rs, grid=self.grid, left_bound=0.0, right_bound=21.0, stats=stats
         )
-        assert stats.merged >= 1
-        assert len(out) < len(rs)
-        for r in out:
-            assert self.grid.is_aligned(r.duration_sec)
-        for a, b in zip(out, out[1:]):
-            assert b.start_sec >= a.end_sec - 1e-9
+        assert len(out) == 1
+        assert out[0].start_sec == pytest.approx(10.0)
+        assert out[0].end_sec == pytest.approx(21.0)
+        assert stats.unfilled == 1
+        assert stats.borrowed == 0
 
-    def test_never_crosses_right_bound(self) -> None:
-        """尾段起点是硬边界：正文补长不得越过它。"""
-        rs = [_r(80.0, 84.9)]
-        out = quantize_sequence(rs, grid=self.grid, right_bound=85.5)
-        assert out[0].end_sec <= 85.5 + 1e-9
+    def test_does_not_borrow_across_right_bound(self) -> None:
+        """右边界（尾段起点）封顶：够不到就不借，也不许靠并段越过它。"""
+        rs = [_r(10.0, 14.9), _r(20.0, 22.8)]  # 第二段整段在右边界之外（正常情况下已被截掉）
+        stats = QuantizeStats()
+        out = quantize_sequence(rs, grid=self.grid, right_bound=15.2, stats=stats)
+        # 到下一段起点只剩 0.3s 的空间（右边界封顶）；并段会把整段拉到 22.8 -> 禁用
+        assert stats.borrowed == 0
+        assert stats.merged == 0
+        assert stats.unfilled == 1
+        assert out[0].start_sec == pytest.approx(10.0)
+        assert out[0].end_sec == pytest.approx(14.9)
 
-    def test_never_negative_start(self) -> None:
-        rs = [_r(0.3, 4.0)]
-        out = quantize_sequence(rs, grid=self.grid, left_bound=0.0, right_bound=100.0)
-        assert out[0].start_sec >= -1e-9
+    def test_does_not_borrow_past_the_next_start(self) -> None:
+        """借来的垫片绝不越过下一段起点（否则会和下一段重叠播两遍）。"""
+        rs = [_r(10.0, 14.9), _r(40.0, 44.9), _r(60.0, 62.8)]
+        out = quantize_sequence(rs, grid=self.grid, right_bound=100.0)
+        for (body, leads), nxt in zip(_units(out), _units(out)[1:]):
+            for lead in leads:
+                assert lead.end_sec <= nxt[0].start_sec + 1e-9
+                assert lead.start_sec >= body.end_sec - 1e-9
 
-    def test_no_overlap_invariants_on_dense_sequence(self) -> None:
-        """高密度序列下只要量化成功，就不允许出现任何重叠或负起点。"""
+    def test_stats_accounting(self) -> None:
+        rs = [_r(10.0, 14.9), _r(40.0, 42.8)]
+        stats = QuantizeStats()
+        quantize_sequence(rs, grid=self.grid, right_bound=100.0, stats=stats)
+        assert stats.segments == 2
+        assert stats.aligned == 1
+        assert stats.borrowed == 1
+        assert stats.padded_tail == 0
+        assert stats.added_sec == pytest.approx(0.7)
+
+    def test_last_segment_counts_as_tail_pad(self) -> None:
+        """末段借不到，只能往右补（吃掉尾段开头）：统计上记成尾补。"""
+        rs = [_r(10.0, 12.8), _r(40.0, 44.9)]
+        stats = QuantizeStats()
+        quantize_sequence(rs, grid=self.grid, right_bound=100.0, stats=stats)
+        assert stats.aligned == 1
+        assert stats.borrowed == 0
+        assert stats.padded_tail == 1
+        assert stats.added_sec == pytest.approx(0.7)
+
+    def test_empty_input(self) -> None:
+        assert quantize_sequence([], grid=self.grid, right_bound=10.0) == []
+
+    def test_unknown_policy_rejected(self) -> None:
+        with pytest.raises(ValueError):
+            quantize_sequence([_r(10.0, 14.9)], grid=self.grid, right_bound=10.0, policy="x")
+
+
+class TestTailPolicy:
+    """`tail` 保留旧行为（补长直接接在本段结尾后面），供回滚与对照。"""
+
+    def setup_method(self) -> None:
+        self.grid = BeatGrid(bpm=124.46, beats=4, base_sec=2.8)
+
+    def test_pads_forward_when_room(self) -> None:
+        rs = [_r(10.0, 14.9), _r(40.0, 42.8)]
+        out = quantize_sequence(rs, grid=self.grid, right_bound=100.0, policy="tail")
+        assert out[0].start_sec == 10.0
+        assert out[0].end_sec == pytest.approx(15.6)
+        assert self.grid.is_aligned(out[0].duration_sec)
+
+    def test_merges_when_no_forward_room(self) -> None:
+        rs = [_r(10.0, 14.9), _r(15.2, 18.0)]
+        stats = QuantizeStats()
+        out = quantize_sequence(
+            rs, grid=self.grid, right_bound=100.0, stats=stats, policy="tail"
+        )
+        assert stats.merged == 1
+        assert out[0].start_sec == pytest.approx(10.0)  # 起点未动
+        assert out[0].end_sec >= 18.0
+        assert self.grid.is_aligned(out[0].duration_sec)
+
+    def test_never_truncates_at_the_end(self) -> None:
+        """最后一段且后面无空间：**不截短**，保持原长并标记 unfilled。"""
+        rs = [_r(10.0, 21.0)]
+        stats = QuantizeStats()
+        out = quantize_sequence(
+            rs, grid=self.grid, left_bound=0.0, right_bound=21.0, stats=stats, policy="tail"
+        )
+        assert out[0].start_sec == pytest.approx(10.0)
+        assert out[0].end_sec == pytest.approx(21.0)
+        assert stats.unfilled == 1
+        assert stats.padded_tail == 0
+
+    def test_does_not_pad_partially(self) -> None:
+        """空档放不下整个补长量时不做"补一半"：那会让这一段仍脱拍。"""
+        rs = [_r(10.0, 14.9)]
+        stats = QuantizeStats()
+        out = quantize_sequence(
+            rs, grid=self.grid, left_bound=0.0, right_bound=15.2, stats=stats, policy="tail"
+        )
+        assert out[0].end_sec == pytest.approx(14.9)
+        assert stats.unfilled == 1
+
+
+class TestInvariants:
+    """两种策略都必须成立的结构性约束。"""
+
+    def setup_method(self) -> None:
+        self.grid = BeatGrid(bpm=124.46, beats=4, base_sec=2.8)
+
+    @pytest.mark.parametrize("policy", PAD_POLICIES)
+    def test_units_aligned_and_spans_disjoint(self, policy: str) -> None:
         rs = [
             _r(5.0, 9.9),
             _r(10.0, 14.9),
@@ -210,54 +303,32 @@ class TestQuantizeSequence:
             _r(26.05, 28.0),
             _r(40.0, 42.8),
         ]
-        out = quantize_sequence(rs, grid=self.grid, right_bound=100.0)
+        out = quantize_sequence(rs, grid=self.grid, right_bound=100.0, policy=policy)
+        for body, leads in _units(out):
+            dur = body.duration_sec + sum(x.duration_sec for x in leads)
+            assert self.grid.is_aligned(dur), f"{body} 单元未对齐（{policy}）"
         for r in out:
-            assert self.grid.is_aligned(r.duration_sec)
             assert r.start_sec >= -1e-9
             assert r.end_sec <= 100.0 + 1e-9
-        for a, b in zip(out, out[1:]):
-            assert b.start_sec >= a.end_sec - 1e-9, f"重叠: {a} / {b}"
+        for (a0, a1), (b0, b1) in zip(_unit_spans(out), _unit_spans(out)[1:]):
+            assert b0 >= a1 - 1e-9, f"重叠: {a0}~{a1} / {b0}~{b1}"
 
-    def test_stats_accounting(self) -> None:
-        rs = [_r(10.0, 12.8), _r(40.0, 44.9)]
-        stats = QuantizeStats()
-        quantize_sequence(rs, grid=self.grid, right_bound=100.0, stats=stats)
-        assert stats.segments == 2
-        assert stats.aligned == 1
-        assert stats.padded_end == 1
-        assert stats.added_sec == pytest.approx(0.7)
-
-    def test_empty_input(self) -> None:
-        assert quantize_sequence([], grid=self.grid, right_bound=10.0) == []
+    @pytest.mark.parametrize("policy", PAD_POLICIES)
+    def test_first_segment_never_before_left_bound(self, policy: str) -> None:
+        rs = [_r(0.3, 4.0)]
+        out = quantize_sequence(
+            rs, grid=self.grid, left_bound=0.0, right_bound=100.0, policy=policy
+        )
+        for r in out:
+            assert r.start_sec >= -1e-9
 
 
 class TestQuantizeIsolated:
     def setup_method(self) -> None:
         self.grid = BeatGrid(bpm=124.46, beats=4, base_sec=2.8)
 
-    def test_uses_obstacles_not_play_order(self) -> None:
-        """开头的导弹副本不在播放序里相邻，补长空间要按其他所有区间算。
-
-        这里后方只有 0.3s（到 15.2 为止），补不齐 0.7s -> 不截短、原样保留。
-        """
-        prefix = _r(10.0, 14.9, "missile")
-        body = [_r(9.0, 9.5), _r(15.2, 18.0)]
-        stats = QuantizeStats()
-        out = quantize_isolated(
-            prefix,
-            grid=self.grid,
-            obstacles=[prefix, *body],
-            left_bound=0.0,
-            right_bound=100.0,
-            stats=stats,
-        )
-        assert stats.unfilled == 1
-        assert out.start_sec == pytest.approx(10.0)
-        assert out.end_sec == pytest.approx(14.9)  # 不越过障碍，也不截短
-        assert out.end_sec <= 15.2 + 1e-9
-
-    def test_grows_forward_when_obstacle_allows(self) -> None:
-        """后方空间足够时正常向后补到整拍组。"""
+    def test_borrows_before_the_next_playback_item(self) -> None:
+        """默认策略：借"播放序下一项"起点之前的那一截。"""
         prefix = _r(10.0, 14.9, "missile")
         obstacles = [prefix, _r(40.0, 42.8)]
         stats = QuantizeStats()
@@ -268,11 +339,96 @@ class TestQuantizeIsolated:
             left_bound=0.0,
             right_bound=100.0,
             stats=stats,
+            next_start=40.0,
         )
-        assert stats.padded_end == 1
-        assert out.start_sec == pytest.approx(10.0)
-        assert out.end_sec == pytest.approx(15.6)
-        assert self.grid.is_aligned(out.duration_sec)
+        assert stats.borrowed == 1
+        assert len(out) == 2
+        assert out[0].start_sec == pytest.approx(10.0)
+        assert out[0].end_sec == pytest.approx(14.9)
+        assert out[1].type == LEAD_TYPE
+        assert out[1].start_sec == pytest.approx(39.3)
+        assert out[1].end_sec == pytest.approx(40.0)
+
+    def test_borrows_before_the_first_body_segment_not_the_video_end(self) -> None:
+        """1115 实测：导弹副本在片尾、正文从片头开始，借的是正文第一段之前那一截。
+
+        按源时间找"最近的空档"会一路找到视频末尾，把结算界面（胜利战绩 +
+        返回大厅倒数）的 0.8s 剪进片头，所以补长方向必须按播放序。
+        """
+        prefix = _r(423.697, 439.697, "missile")  # 16.0s -> 要补 0.8s
+        first_body = _r(51.398, 54.198)
+        stats = QuantizeStats()
+        out = quantize_isolated(
+            prefix,
+            grid=self.grid,
+            obstacles=[prefix, first_body, _r(60.997, 63.797)],
+            left_bound=0.0,
+            right_bound=491.043,
+            stats=stats,
+            next_start=first_body.start_sec,
+        )
+        assert stats.borrowed == 1
+        assert [r.type for r in out] == ["missile", LEAD_TYPE]
+        # 垫片紧贴正文第一段起点，播放上和它无缝
+        assert out[1].start_sec == pytest.approx(50.598)
+        assert out[1].end_sec == pytest.approx(first_body.start_sec)
+        # 单元回到 6 个拍组，且没有取到片尾的结算界面
+        assert sum(r.duration_sec for r in out) == pytest.approx(16.8)
+        assert self.grid.is_aligned(sum(r.duration_sec for r in out))
+        assert out[1].start_sec < 400.0
+
+    def test_pads_in_place_when_there_is_no_successor(self) -> None:
+        """没有下一段（末尾只有一个副本）：就地往后补。"""
+        prefix = _r(10.0, 14.9, "missile")
+        stats = QuantizeStats()
+        out = quantize_isolated(
+            prefix,
+            grid=self.grid,
+            obstacles=[prefix, _r(6.0, 9.9)],
+            left_bound=0.0,
+            right_bound=100.0,
+            stats=stats,
+        )
+        assert stats.padded_tail == 1
+        assert len(out) == 1
+        assert out[0].end_sec == pytest.approx(15.6)
+
+    def test_unfilled_when_neither_side_is_free(self) -> None:
+        """借不到、就地也压到别人身上：保持原长并标记，副本没有合并分支。"""
+        prefix = _r(10.0, 14.9, "missile")
+        stats = QuantizeStats()
+        out = quantize_isolated(
+            prefix,
+            grid=self.grid,
+            obstacles=[prefix, _r(9.0, 9.9), _r(15.0, 18.0)],
+            left_bound=0.0,
+            right_bound=100.0,
+            stats=stats,
+        )
+        assert stats.unfilled == 1
+        assert len(out) == 1
+        assert out[0].start_sec == pytest.approx(10.0)
+        assert out[0].end_sec == pytest.approx(14.9)
+
+    def test_grows_forward_under_tail_policy(self) -> None:
+        """`tail` 策略：后方空间足够时正常向后补到整拍组。"""
+        prefix = _r(10.0, 14.9, "missile")
+        obstacles = [prefix, _r(40.0, 42.8)]
+        stats = QuantizeStats()
+        out = quantize_isolated(
+            prefix,
+            grid=self.grid,
+            obstacles=obstacles,
+            left_bound=0.0,
+            right_bound=100.0,
+            stats=stats,
+            policy="tail",
+            next_start=40.0,
+        )
+        assert stats.padded_tail == 1
+        assert len(out) == 1
+        assert out[0].start_sec == pytest.approx(10.0)
+        assert out[0].end_sec == pytest.approx(15.6)
 
     def test_never_overlaps_obstacles(self) -> None:
         prefix = _r(10.0, 14.9, "missile")
@@ -284,6 +440,8 @@ class TestQuantizeIsolated:
             left_bound=0.0,
             right_bound=100.0,
             stats=QuantizeStats(),
+            next_start=15.0,
         )
-        assert out.end_sec <= 15.0 + 1e-9
-        assert out.start_sec >= 9.9 - 1e-9
+        for r in out:
+            assert r.end_sec <= 15.0 + 1e-9
+            assert r.start_sec >= 9.9 - 1e-9

@@ -117,7 +117,7 @@ Behavior (spec: `auto-cut.md`):
 3. BGM (`data/bgm.wav`, replace with `--bgm none`) aligns to frame 0, or to the missile-landing camera cut when segments[0] is a missile segment. **落地切镜 == "后自动引爆"文字消失的第一帧**（`landing.py`，`method="ocr-vanish"`）：导弹飞行时顶部一直挂着绿色倒计时，落地切到第三人称时这行字消失，所以这是因果同源的信号，不是代理特征。扫描窗口 = `[锚点 - LOOKBACK_SEC(1.5s), 锚点 + pad_after]`，锚点 = 清单里的末次 OCR 命中（`missile_ocr_end_sec`）；判据 = **连续 `OCR_ABSENT_CONFIRM`(8) 帧无文字**，取该连续段的第一帧（OCR 漏检真实存在，1204 实测 `T.T.TTTT...T.....` 有孤立漏检；**段内连续漏检最长 5 帧**——1113/1119/1125/1129 实测，判据取 3 会在这类漏检处提前 4~61 帧触发，BGM 早进 0.07~0.68s，取 8 全部吃掉）。窗口内根本没见到文字时放宽到整个导弹片段重扫一次；见过文字但一直到末尾都还在（真没切镜）则回退到窗口末尾（`method="suffix-end"`）。
    - **不要退回暗角比 + 帧差那一套**。旧实现用“四角/中心亮度比”识别瞄准镜视图 + 连续 3 帧退出 + 帧差峰值精化，有两个致命问题：①**落地后还会连续切好几次镜**（实测 1203 输出里 7.5/9.7/11.6/12.3s 各一次，1204 五次），从后往前或按“任意一次低→高跳变”去找，先撞上的一定是后面那几次——1202/1203/1204 因此全部退化成 `suffix-end`，BGM 迟到约 3.9s；②阈值型状态机在光照/烟雾下会漂，需要 PERSIST/预滚一堆补丁。
    - 实测（成片轴 → 输出轴，对比最终成片里暗角消失的真实位置）：1202 11.050s→7.610s（真值 7.700）、1203 10.900s→7.507s（真值 7.500）、1204 11.584s→7.978s（真值 8.100）、1201 11.184s→7.702s、1205 10.884s→7.495s。
-   - **窗口不能锚在片段末尾**：节拍量化只向后补长导弹段，末尾被推后 1.8~3.0s，窗口跟着后移，切镜就被推出窗口（1202 真实切镜在段内 4.9s，窗口起点却被推到 11.8s）。锚点用末次 OCR 命中才与量化解耦。
+   - **窗口不能锚在片段末尾**：节拍量化会改片段长度（默认在段后插一段"下一击的铺垫"垫片、必要时并入后一段；末段还会把尾段起点后移），窗口跟着末尾走就会把真正的切镜推出窗口（1202 真实切镜在段内 4.9s，旧的全尾补策略下窗口起点被推到 11.8s）。锚点用末次 OCR 命中才与量化解耦。
 4. Original audio is kept at its loudness (`amix normalize=0`, `alimiter` only for peak safety); BGM fades out over the last `--fade-sec` (15s). The suffix value travels through the manifest so stage 2 matches stage 1's configured pads: `save_clip_manifest` writes `missile_pad_after_sec` (only when `--missile` is on), `load_manifest` reads it back (**do not drop this line**: without it `--missile-pad-after` silently has no effect on stage 2, since `plan_autocut` only ever sees `None` and falls back), and `plan_autocut` resolves it as manifest value → explicit param → `constants.MISSILE_PAD_AFTER` (old manifests lack the field). A value that is missing, non-numeric, or `<= 0` stays `None` and falls back. `has_audio` (source has an audio track) and `has_bgm` (a second `-i` input exists) are **independent** flags in `build_filter_graph`: `--bgm none` on a video with audio keeps the original audio unmixed (`[fa]anull[aout]`) and must never emit `[1:a]`, or ffmpeg aborts with "Invalid file index 1 in filtergraph description".
 
 Rendering performance & fade (learned from real renders — do not regress):
@@ -149,8 +149,8 @@ python main.py clip-batch --input-dir data/test/input --output-dir data/test/out
 关键规则（不要回退）：
 - **缓存默认开启**：第一阶段成片+清单同时存在才跳过检测导出（只 mp4 无 json 视为不完整，会重跑）。`--force` 忽略全部缓存强制重做。候选扫描独立缓存，源文件或配置变化后自动重扫；旧结果完成替换时归档。
 - **第二阶段缓存看渲染配方标记，不只看文件存在**（`montage/layout.py`）：成片渲染时把 `autocut-v<N>;speed=..;[bpm=..;beats=..;base=..;]cut=..;fade=..` 写进 mp4 的 `comment` metadata（`-metadata comment=`），`autocut_cached` 用 ffprobe 读回比对，不一致就自动重做。
-  - `AUTOCUT_RECIPE_VERSION` 是手工维护的常量：**滤镜语义或片段长度规则每次实质变更都要 +1**，否则旧成片会被误判为可复用。当前 v5（v1 = aresample 重同步；v2 = 拍组量化 + BPM 推导倍速；v3 = 落地切镜锚定末次 OCR；v4 = 落地切镜判据改为“文字消失的第一帧”；v5 = 越界导弹连片头副本一起丢）。v1~v4 成片现在一律判为过期。
-  - 参数部分覆盖 `--speed`/`--cut-value`/`--fade-sec` 变更；**有 `beat` 段时还要覆盖 `bpm`/`beats`/`base`**——三者决定第一阶段量化出的片段长度，speed 只是它们的推导结果，只比 speed 无法区分"换了 BPM 但倍速碰巧相同"。
+  - `AUTOCUT_RECIPE_VERSION` 是手工维护的常量：**滤镜语义或片段长度规则每次实质变更都要 +1**，否则旧成片会被误判为可复用。当前 v7（v1 = aresample 重同步；v2 = 拍组量化 + BPM 推导倍速；v3 = 落地切镜锚定末次 OCR；v4 = 落地切镜判据改为“文字消失的第一帧”；v5 = 越界导弹连片头副本一起丢；v6 = 补长方向改为向前补，未发布；v7 = 补长改为借"下一段开头之前的一截"）。v1~v6 成片现在一律判为过期。
+  - 参数部分覆盖 `--speed`/`--cut-value`/`--fade-sec` 变更；**有 `beat` 段时还要覆盖 `bpm`/`beats`/`base`**——三者决定第一阶段量化出的片段长度，speed 只是它们的推导结果，只比 speed 无法区分"换了 BPM 但倍速碰巧相同"。补长策略 `--beat-pad` 连同清单里的 `beat.pad` 一起写进标记（`pad=…`），换方向后第二阶段同样判过期。
   - 主流程侧走 `handlers._stage_recipe(vo)`：倍速按该视频的清单算（无节拍信息回退 `DEFAULT_SPEED`），cut_value/fade_sec 用 `inspect` 取 `plan_autocut` 的签名默认值，**不要在别处硬编码**（改了默认值而比对仍用旧值 = 静默失配）。
   - 无标记的历史成片 `read_recipe_tag` 返回 `None`，一律视为过期。
 - **容错**：批量模式下单视频第一阶段失败不中断后续视频；第二阶段失败只告警，保留已生成的集锦。
@@ -184,19 +184,28 @@ speed         = base_sec / quantum = base_sec * bpm / (beats * 60)
 - 默认 `--bpm 124.46` = 母带 127bpm 按 0.98 倍速播放（**实测 BGM 就是这个速度**，`data/bgm.wav` 自相关峰值 124.53）；`--beats 4`、`base_sec 2.8` -> `speed = 1.452033`。历史硬编码的 1.45 正是它的近似值，**现在倍速只作为推导结果存在，不再手写**。
 - `base_sec` 不能写死：它跟 `--fixed-duration-frames` 联动，改了固定时长倍速必须跟着变。`--bpm 0` 关闭量化。
 - **量化必须发生在第一阶段**（`build_clip_plan`，`trim_ranges_overlapping_tail` 之后、`append_video_tail` 之前）。第二阶段拿到的是拼好的成片，段间紧邻、没有源画面可取，补长只能在源视频上重新取帧。
-- **只向后补，起点绝对不动**（`quantize_sequence` 的核心不变量）：`start_sec` 永不改变，只动 `end_sec`。起点决定"击杀发生在段内第几秒"和"从哪个画面开始"，一旦前移，同类击杀在段内的位置就不一致，节奏也散。
-  - 后面有空间 -> 直接延长尾部；
-  - 后面没空间 -> **并入后一段**，合并后的整段重新按整数拍组向后补（两段间的空隙一并收进画面）。
+- **默认借"下一段开头之前的那一截"（`--beat-pad borrow`）**：某段差 `need` 秒时，从**下一段起点之前**取出 `[下一段起点-need, 下一段起点]`，作为一段垫片接在**本段之后**播放。本段自身起止都不动（击杀位置不变），借来的那截紧贴下一段——播放上是连续的，于是补出来的时长变成**下一击的走位/开镜**，而不是击杀之后盯着空镜。
+  - 空档（本段末尾 → 下一段起点）不足 `need` 时借不到（再往前会撞上本段自己的画面）-> **并入下一段**重新量化，再和再下一段做同样的事（可以连锁），这就是"合并两个片段成一个、继续往下算"；
+  - **垫片不是独立一段**（清单里 `type="lead"`，`ClipPlan.clip_count` 不计它）：源区间与本段不连续，导出时必须单独切一刀，但记账上属于前一段的补长；
+  - **为什么不会影响下一段**：这 `need` 秒记在前一段名下，下一段的源区间、长度、击杀在段内的位置（2.8s 片段恒为段首后 2.0s / 71%）全都不变，起点照样落在拍组边界上；垫片与下一段源时间连续、播放无缝，所以多出来的时长实际上就是"下一段开头"的画面。**不要**为了省这一刀把垫片并进下一段的区间（那会把下一段撑成非整数拍组，节奏才真的错位）；
+  - **切点**：本段结尾（本段 → 垫片）是单元内切点，落在拍点之前——本段自然长度本来就不是整数拍组，这正是要补的原因；单元之间（下一段起点）仍精确落在拍组上。代价只是"跳进下一击铺垫的那一刀提前了 `need` 秒"；
+  - 末段没有下一段可借 -> 只能把这 `need` 秒接在本段结尾（吞掉尾段开头），随后**尾段起点后移、尾段变短**（`ClipPlan.tail_shortened_sec`）；这也解释了统计里的"尾补"只剩末段那 2 段；
+  - `--beat-pad tail`：旧行为（补长直接接在本段结尾后面、击杀之后是空镜），回滚与对照用；
+  - **不要**把补长做成本段起点前移（试过：会吃掉上一击打完到本击之间的画面，且击杀在段内位置从 2.0s 漂到 2.0~4.4s），也**不要**让垫片越过下一段起点（那会和下一段重复播同一段画面）。
 - **对齐只许加长，绝不截短**（唯一例外是单段 2.8s 归一化）。补不齐就保持原长并标记 `unfilled`，由调用方处理；**不要**为了对齐去砍片段尾部——导弹的看点是落地那一下，砍掉等于没内容。
-- **末段补不齐且无空间时，缩短尾段而不是截短末段**：把尾段起点后移 `need` 秒、从没有倍速的尾段里让出空间，让这一段留在倍速段落内（`ClipPlan.tail_shortened_sec`）。让出量恒小于一个拍组，尾段不会缩没。这样"有倍速的部分"优先，尾段是唯一可牺牲的缓冲。
+- **末段补不齐时缩短尾段**：把尾段起点后移 `need` 秒、从没有倍速的尾段里让出空间，让这一段留在倍速段落内（`ClipPlan.tail_shortened_sec`）。`need` 按"当前长度离下一个拍点的差"算。让出量恒小于一个拍组（最大一档 2.8s），尾段不会缩没。
+  - 实现细节：末段先被标成 `unfilled`（借不到），调用方把尾段起点后移后**从头重跑一遍量化**（用 `pre_quant` 副本，避免把已插进去的垫片当成新片段）；第二遍右边界变宽，末段才会往右补上这 `need` 秒。
 - **与尾段重叠的导弹片段整段丢弃**（`drop_missiles_overlapping_tail`），不像击倒片段那样截到尾段起点——截出来的半截导弹基本没内容。内容不丢：片头的**前置导弹副本**来自 `m_clips`、不参与这个丢弃，仍在片头以倍速播一次，同时承担 auto-cut 的落地对齐锚点。
   - **顺序不能反**：先丢弃（看原始 `end` 是否越过尾段起点）、再截击倒段、再量化。若先截断，导弹的 `end` 就等于尾段起点、不再"越界"，丢弃逻辑永远触发不了。
-- 2.8s 固定时长归一化（`normalize_clip_to_fixed_duration`）同一策略：起点 = `kill.start_sec - pad_before` 恒定，偏短延长尾垫、偏长削减尾垫；尾垫削到 0 仍偏长就保留自然长度（**宁可不对齐也不动起点、不截断击杀**）。旧实现在击杀偏长时削减前垫推后起点，已废弃。
+- 2.8s 固定时长归一化（`normalize_clip_to_fixed_duration`）**保持只动尾部**：起点 = `kill.start_sec - pad_before` 恒定，偏短延长尾垫、偏长削减尾垫；尾垫削到 0 仍偏长就保留自然长度（**宁可不对齐也不动起点、不截断击杀**）。这是刻意的例外——那 0.3s 在 2.5s 段上是"少看 0.3s 空镜"，挪到头部等于削前垫画面。
 - 约束（`quantize_sequence` 保证）：补长只用相邻片段之间的空隙，**量化后任意两段源区间不得重叠**（否则同一段画面播两遍）；正文不越过尾段起点。
-- **尾段不参与约束**：它原速播放。开头的**前置导弹副本**用 `quantize_isolated`，补长空间按"其他所有区间"算而不是播放序邻居；其右边界用**视频末尾**（副本不属于正文，不受尾段起点约束，卡在尾段起点会让它补不齐——而它是 BGM 落地对齐的锚点）。
-- 量化结果写进清单的 `beat` 段（`bpm`/`beats`/`base_sec`/`quantum_sec`/`speed`），第二阶段据此取倍速，所以整条链路只需要一个全局倍速，不必逐段变速。
-- 11 月 30 期真实数据（1226 个正文片段）：已对齐 971、向后补 217、合并 36、**丢弃越界导弹 2 段（1103/1113）**、无截短、**补不齐 0**；起点零漂移、重叠零、越界零。合并数从双向策略的 3 升到 36 是"只向后"的必然代价（空隙太窄时只能并入下一段）。
-- 回归测试：`tests/test_beats.py`（合成用例）+ `tests/test_beats_realdata.py`（直接读 11 月清单，含"起点不动""终点不回缩"两条不变量，素材盘不在时跳过）+ `TestTailBeatInteraction`（三条新规则的端到端行为）。
+- **尾段不参与约束**：它原速播放。开头的**前置导弹副本**用 `quantize_isolated`，补长空间按"其他所有区间"算（垫片不得与任何区间重叠，含副本自己）。补长方向同样是"借下一段开头"，但副本在**播放序**上的下一项是正文第一段：导弹一般落在片尾、正文却从片头开始，源时间顺序和播放序无关，所以借的是 `[正文第一段起点-need, 正文第一段起点]`，播放上与正文第一段无缝。
+  - **不要**按源时间找邻居、更不要退到"视频末尾"那块空间去借。1115 实测：副本 16.0s 差 0.8s，旧写法借到的是片尾结算界面的 `[490.24, 491.04]`——0.8s 胜利战绩 + 返回大厅倒数被剪进片头，和尾段还重复播一遍。清单里副本是首段、垫片紧随其后，**拼接时不要再按源时间排序**（垫片源区间可能比副本靠前得多，排序会把它挪到片头最前面）。
+  - 借不到（没有正文 / 那一截被占 / 会越过片头）就地往后补；就地也压到别人身上才保持原长并标 `unfilled`——副本没有合并分支（并进来会把别人的画面收进片头），它又是 BGM 落地对齐的锚点，宁可脱拍也不动它的起点。
+- 量化结果写进清单的 `beat` 段（`bpm`/`beats`/`base_sec`/`quantum_sec`/`speed` + `pad` 策略留痕），第二阶段据此取倍速，所以整条链路只需要一个全局倍速，不必逐段变速。
+- 真实数据（`2026.11` 里唯一未量化过的 1101–1107，282 个正文片段；`python output/tmp/beats_probe/validate_manifests.py --natural` 离线复算，不跑检测）：天然对齐 230；需要补长 43 段（补量中位 1.4s、p90 2.1s、最大 2.5s），其中**借下一段开头 41 段 / 末段往右补 2 段**，合并 9 次，补不齐 0；补长合计 47.70s；违规（未对齐/重叠/越界）0；最长单元 22.40s（那本身就是一段 20.9s 的导弹素材，8 拍组）。旧的全尾补对照：段数与合并数完全相同——两种写法吃的是同一段空档，区别只在取紧贴本段结尾那一截、还是紧贴下一段起点那一截（前者是击杀后的空镜，后者是下一击的铺垫）。
+- **离线验证优先**：这套算法只依赖清单里的源区间，改方向/阈值时用上面那个脚本即可，不需要重新检测、解码视频（一次真实检测约 6 分钟/期，纯属浪费）。
+- 回归测试：`tests/test_beats.py`（合成用例：`TestBorrowPolicy` / `TestTailPolicy` / `TestInvariants` / `TestQuantizeIsolated`）+ `tests/test_beats_realdata.py`（直接读 11 月清单：单元对齐/不重叠/边界/总量不回缩/起点不动/垫片贴住下一段起点，素材盘不在时跳过）+ `TestTailBeatInteraction`（尾段与节拍交互的端到端行为，含"中段借补 + 垫片单独成段"）。
 
 ## 封面选取（手动触发）
 
@@ -239,7 +248,7 @@ python tools/classify_dir.py data/test -o output/roi_results --save-roi
 
 ## Development
 
-- **Tests**: `pytest tests/ -q -p no:cacheprovider` (222 tests: 16 CLI mode + 38 auto-cut (cut-button/filter-graph/recipe/manifest/suffix-resolution/OCR 锚点透传) + 71 main-pipeline layout/recipe-cache/stats-parser/map-correction/tail-overlap-dedup/归一化起点/尾段与节拍交互/导弹图标重叠合并/落地 OCR 消失判定 + 29 节拍量化 + 8 节拍真实数据 + 7 cover-candidate + 53 cover-review; the cache plugin is blocked by the file sandbox).
+- **Tests**: `pytest tests/ -q -p no:cacheprovider` (241 tests: 16 CLI mode + 38 auto-cut (cut-button/filter-graph/recipe/manifest/suffix-resolution/OCR 锚点透传) + 78 main-pipeline layout/recipe-cache/stats-parser/map-correction/tail-overlap-dedup/归一化起点/尾段与节拍交互/导弹图标重叠合并/落地 OCR 消失判定 + 38 节拍量化 + 11 节拍真实数据 + 7 cover-candidate + 53 cover-review; the cache plugin is blocked by the file sandbox).
 - **Dependencies**: managed via `uv pip install`. `requirements.txt` lists 6 packages (opencv-python, numpy, torch, rapidocr, onnxruntime, pytest).
 - GPU (CUDA) is optional; PyTorch falls back to CPU.
 - Template files live in `template/` and are required for detection. `template/icon_classifier.pt` is optional but required for the default classifier-only mode.

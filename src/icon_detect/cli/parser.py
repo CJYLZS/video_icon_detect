@@ -17,6 +17,7 @@ from icon_detect.constants import (
     ROI_CHECK_DIR,
 )
 from icon_detect.cover_candidates.scanner import DEFAULT_COVER_THRESHOLD
+from icon_detect.montage.beats import DEFAULT_PAD_POLICY, PAD_POLICIES
 
 
 def _add_time_range_group(parser: argparse.ArgumentParser) -> None:
@@ -133,7 +134,7 @@ def _add_clip_common_args(parser: argparse.ArgumentParser) -> None:
         default=DEFAULT_FIXED_DURATION_FRAMES,
         metavar="N",
         help=f"固定每段剪辑帧数，默认开启 {DEFAULT_FIXED_DURATION_FRAMES} 帧（2.8s@60fps）；"
-        "前垫固定不变、只调整后垫，击杀偏移量恒定；传 0 可禁用",
+        "归一化只调后垫、击杀偏移量恒定（节拍量化另按 --beat-pad 决定补长方向）；传 0 可禁用",
     )
     parser.add_argument(
         "--fixed-duration-min",
@@ -170,6 +171,13 @@ def _add_clip_common_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         metavar="SEC",
         help="一个拍组对应的源片段长度（秒）；缺省取 --fixed-duration-frames/--output-fps",
+    )
+    parser.add_argument(
+        "--beat-pad",
+        choices=PAD_POLICIES,
+        default=DEFAULT_PAD_POLICY,
+        help="补长方向：borrow=借下一段起点之前的一截，接在本段之后播（默认，补长落在下一击之前）；"
+        "tail=旧行为（直接接在本段结尾后面补，回滚用）",
     )
 
 
