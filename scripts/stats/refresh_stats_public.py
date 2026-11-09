@@ -115,7 +115,7 @@ def main():
           % (args.out, len(items), sum(1 for i in items.values() if i['view'] > 0)))
     print('  仍在等待发布 %d 条：%s' % (len(pending), ', '.join(pending) or '—'))
     if moved:
-        print('  本轮由 0 变为有播放 %d 条：%s'
+        print('  由 0 变为有播放 %d 条：%s'
               % (len(moved), ', '.join('%s=%d' % (m['bvid'], m['view']) for m in moved)))
     if failed:
         print('  ⚠ 取数失败 %d 条：%s' % (len(failed), failed))

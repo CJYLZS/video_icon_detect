@@ -13,19 +13,18 @@
 
 ## 播放量分析
 
-- [长期分析与规则](analytics/播放量分析.md)：第 12 节（2026-11-02）为当前口径
-- [2026-11-02 播放量复核](analytics/reports/2026-11-02.md)：含 18 个标题类型各自的历史最高播放标题
-- [2026-10-31 播放量复核](analytics/reports/2026-10-31.md)
-- [2026-10-23 播放量复核](analytics/reports/2026-10-23.md)
-- [2026-10-12 播放量复核](analytics/reports/2026-10-12.md)
-- [2026-10-12 句式复核](analytics/reports/句式播放量复核_2026-10-12.md)
+- [播放量分析（现状）](analytics/播放量分析.md)：当前水位、标题形态与类型口径，数据基准 2026-11-09
+- [2026-11-09 播放量复核](analytics/reports/2026-11-09.md)：当次脚本原始输出
 
-取数与分析脚本：`scripts/stats/fetch_stats.mjs`（Edge/CDP）→ 工作区根目录的
-`stats_snapshot*.json`；分析用 `python scripts/stats/analyze_stats.py --cur <快照> --prev <基线>`；
-类型归属与各类型最高播放用 `python scripts/stats/title_types.py --snap <快照>`。
-受限环境（沙箱禁写浏览器 profile / Edge 新 cookie 解不出）可用
-`scripts/stats/refresh_stats_public.py` 走公开接口原地刷新既有快照，或用
-`fetch_stats_cookie.mjs` + `dump_cookie_key.py` 降级（仅对 v10 cookie 有效）。快照不默认入库。
+`analytics/reports/` 下每个文件是一次运行的原始输出，只对应它自己那份快照。
+
+取数与分析脚本：`node scripts/stats/fetch_stats.mjs`（Edge 自动化 profile，`/x/web/archives` 全量分页）
+把完整快照写到工作区根目录 `stats_snapshot*.json`；无登录态时用
+`python scripts/stats/refresh_stats_public.py --base <旧快照> --out <新快照>` 走公开 `web-interface/view`
+接口原地刷新已知 BVID（新稿用 `--extra-bvid` 补）。分析用
+`python scripts/stats/analyze_stats.py --cur <快照> --prev <基线>`；类型归属与各类型最高播放用
+`python scripts/stats/title_types.py --snap <快照>`。
+`fetch_stats_cookie.mjs` + `dump_cookie_key.py` 只对 v10 cookie 有效，新版 Edge（v20）解不出。快照不默认入库。
 
 不同日期快照的播放数不可混作同一天；播放量只用于找表达底稿，不能宣称某词必然带来高播放。
 

@@ -152,7 +152,7 @@ def main():
             rs = [r[0] for r in rows]
             print(f'  age {b:6s} n={len(rows):2d} 涨幅中位 ×{median(rs):.2f} 区间 ×{min(rs):.2f}~×{max(rs):.2f}')
         new = [i for i in pub if i['bvid'] not in pprev]
-        print(f'  本轮新发布 {len(new)} 条（基线里没有）；其中满 14 天 {sum(1 for x in new if x["age"] >= 14)} 条')
+        print(f'  新发布 {len(new)} 条（基线里没有）；其中满 14 天 {sum(1 for x in new if x["age"] >= 14)} 条')
         for i in sorted(new, key=lambda x: -x['view'])[:8]:
             print(f'    {i["dt"]:%m-%d} {i["view"]:6d} age{i["age"]:2d}d {i["title_n"][:40]}')
 
