@@ -245,6 +245,7 @@ speed         = base_sec / quantum = base_sec * bpm / (beats * 60)
 工作区技能 `.dsh/skills/bilibili-cover-select/SKILL.md`（`bilibili-cover-select`）是选图规则的事实来源，不要在这里复制规则。工具 `tools/cover_review.py` 提供 `overview`（全部候选拼图＋前七日原封面，突出前两天）、`shortlist`（指定排名放大）、`select`（JPEG 原字节复制＋SHA256，拒绝覆盖任何已有原封面）。完整命令与产物见 `docs/cover-selection.md`。
 
 - 仅手动触发，不接 `clip` / `clip-batch`；不自动 JEV 二筛、美化或投稿。
+- 一期一个子 agent 承担全部读图并自行落盘，主 agent 只协调（日期、派发、并发不超过 3、哈希核对、展示），不打开任何总览拼图、入围图或原图；分工与回报格式见技能。
 - 拼图和索引默认在 `.dsh/tmp/cover_review/` 的唯一 run 目录；素材盘只新增经选定的同级 `封面.jpg`，不改变候选或既有封面。
 - 测试：`python -m pytest tests/test_cover_review.py -q -p no:cacheprovider`。
 
