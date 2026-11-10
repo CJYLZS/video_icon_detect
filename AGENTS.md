@@ -163,9 +163,10 @@ python main.py clip-batch --input-dir data/test/input --output-dir data/test/out
 - **缓存默认开启**：第一阶段成片+清单同时存在才跳过检测导出（只 mp4 无 json 视为不完整，会重跑）。`--force` 忽略全部缓存强制重做。候选扫描独立缓存，源文件或配置变化后自动重扫；旧结果完成替换时归档。
 - **第二阶段缓存看渲染配方标记，不只看文件存在**（`montage/layout.py`）：成片渲染时把 `autocut-v<N>;speed=..;[bpm=..;beats=..;base=..;]cut=..;fade=..` 写进 mp4 的 `comment` metadata（`-metadata comment=`），`autocut_cached` 用 ffprobe 读回比对，不一致就自动重做。
   - `AUTOCUT_RECIPE_VERSION` 是手工维护的常量：**滤镜语义或片段长度规则每次实质变更都要 +1**，否则旧成片会被误判为可复用。当前 v9；v1~v8 的成片一律判为过期。
-  - 参数部分覆盖 `--speed`/`--cut-value`/`--fade-sec` 变更；**有 `beat` 段时还要覆盖 `bpm`/`beats`/`base`**——三者决定第一阶段量化出的片段长度，speed 只是它们的推导结果，只比 speed 无法区分"换了 BPM 但倍速碰巧相同"。补长策略 `--beat-pad` 连同清单里的 `beat.pad` 一起写进标记（`pad=…`），换方向后第二阶段同样判过期。
+  - 参数部分覆盖 `--speed`/`--cut-value`/`--fade-sec` 变更；**有 `beat` 段时还要覆盖 `bpm`/`beats`/`base`**——三者决定第一阶段量化出的片段长度，speed 只是它们的推导结果，只比 speed 无法区分"换了 BPM 但倍速碰巧相同"。补长策略只认清单里的 `beat.pad`（`pad=…`），写入侧 `AutoCutPlan.recipe` 与比对侧 `handlers._stage_recipe` 必须同源；清单没有这个字段（v7 之前的清单）就两边都不写，**不要拿本次命令行的默认值顶上**——旧垫片内容会被标成新策略，缓存从此一直命中。`--beat-pad` 要生效必须先重跑第一阶段（`--force`）让清单写下新的 `pad`。
   - 主流程侧走 `handlers._stage_recipe(vo)`：倍速按该视频的清单算（无节拍信息回退 `DEFAULT_SPEED`），cut_value/fade_sec 用 `inspect` 取 `plan_autocut` 的签名默认值，**不要在别处硬编码**（改了默认值而比对仍用旧值 = 静默失配）。
   - 无标记的历史成片 `read_recipe_tag` 返回 `None`，一律视为过期。
+  - **还要求成片不比集锦旧**（`cut.stat().st_mtime < clip.stat().st_mtime` 即重做）。配方标记只描述渲染参数，第一阶段重跑会按新的检测/量化结果重写 `<stem>.mp4`，标记却可能分毫不动（bpm/pad/speed 都没变）。只比标记的话，"挪走清单强制重检测"这类操作会让二阶段静默留在旧集锦剪出来的成片上；比 mtime 能兜住所有"一阶段重跑了"的路径，不必手动删 `_bgm.mp4`。
 - **容错**：批量模式下单视频第一阶段失败不中断后续视频；第二阶段失败只告警，保留已生成的集锦。
 - 编码加速对两阶段统一生效：`--gpu`/`--cpu` 三态覆盖（互斥），默认自动检测 nvenc → `h264_nvenc -preset p7 -cq 18` + `-hwaccel cuda`。
 - `-o/--output` 与 batch 的 `--output-dir` 现在是**根目录**语义（其下建 `<stem>/` 子目录）；`--meta-json`/`--meta-dir`、`--segments-dir` 仍可选叠加。
@@ -263,7 +264,7 @@ python tools/classify_dir.py data/test -o output/roi_results --save-roi
 
 ## Development
 
-- **Tests**: `pytest tests/ -q -p no:cacheprovider` (245 tests: 16 CLI mode + 38 auto-cut (cut-button/filter-graph/recipe/manifest/suffix-resolution/OCR 锚点透传) + 78 main-pipeline layout/recipe-cache/stats-parser/map-correction/tail-overlap-dedup/归一化起点/尾段与节拍交互/导弹图标重叠合并/落地 OCR 消失判定 + 42 节拍量化 + 11 节拍真实数据 + 7 cover-candidate + 53 cover-review; the cache plugin is blocked by the file sandbox).
+- **Tests**: `pytest tests/ -q -p no:cacheprovider` (247 tests: 16 CLI mode + 38 auto-cut (cut-button/filter-graph/recipe/manifest/suffix-resolution/OCR 锚点透传) + 80 main-pipeline layout/recipe-cache/stats-parser/map-correction/tail-overlap-dedup/归一化起点/尾段与节拍交互/导弹图标重叠合并/落地 OCR 消失判定 + 42 节拍量化 + 11 节拍真实数据 + 7 cover-candidate + 53 cover-review; the cache plugin is blocked by the file sandbox).
 - **Dependencies**: managed via `uv pip install`. `requirements.txt` lists 6 packages (opencv-python, numpy, torch, rapidocr, onnxruntime, pytest).
 - GPU (CUDA) is optional; PyTorch falls back to CPU.
 - Template files live in `template/` and are required for detection. `template/icon_classifier.pt` is optional but required for the default classifier-only mode.

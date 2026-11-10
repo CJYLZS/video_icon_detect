@@ -53,6 +53,7 @@ class AutoCutPlan:
             bpm=self.manifest.beat_bpm,
             beats=self.manifest.beat_beats,
             base_sec=self.manifest.beat_base_sec,
+            pad=self.manifest.beat_pad,
         )
 
     @property

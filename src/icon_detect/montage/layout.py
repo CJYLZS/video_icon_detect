@@ -7,8 +7,10 @@
 
 缓存规则：
 - 第一阶段：clip 与 manifest 同时存在即视为缓存命中；
-- 第二阶段：cut 存在【且】其内嵌的渲染配方标记与当前一致才命中
+- 第二阶段：cut 存在【且】其内嵌的渲染配方标记与当前一致【且】不比 clip 旧才命中
   （标记写在 mp4 的 comment metadata 里，见 autocut_recipe_tag）；
+  配方标记只描述渲染参数，看不出源集锦已经换了内容，所以另用 mtime 判“成片是不是
+  从这份集锦剪出来的”：cut 比 clip 旧就重做；
 - --force 时全部视为未命中。
 """
 
@@ -132,13 +134,19 @@ def autocut_cached(
     recipe: str,
     force: bool = False,
 ) -> bool:
-    """第二阶段成片是否可复用：文件存在且内嵌配方标记与 recipe 一致。
+    """第二阶段成片是否可复用：文件存在、内嵌配方标记与 recipe 一致、且不比集锦旧。
 
-    历史成片没有标记（返回 None），渲染逻辑或参数变更后标记不匹配，
-    两种情况都判为未命中，自动重做——不必手动删文件。
+    历史成片没有标记（返回 None），渲染逻辑或参数变更后标记不匹配，两种情况都判为
+    未命中，自动重做——不必手动删文件。
+
+    还要比 mtime：配方标记只覆盖渲染参数，第一阶段重跑会按新的检测/量化结果重写
+    <stem>.mp4，标记却纹丝不动（同样的 bpm/pad/speed）。此时成片比集锦旧，说明它是
+    从旧集锦剪出来的，必须重做——否则一阶段一重跑，二阶段就静默留在旧内容上。
     """
     if force:
         return False
     if not vo.cut.is_file():
+        return False
+    if vo.clip.is_file() and vo.cut.stat().st_mtime < vo.clip.stat().st_mtime:
         return False
     return read_recipe_tag(vo.cut) == recipe

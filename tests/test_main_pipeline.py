@@ -111,6 +111,34 @@ class TestCacheFlags:
         assert layout.autocut_cached(vo, recipe=current)
         assert not layout.autocut_cached(vo, recipe=current, force=True)
 
+    def test_autocut_cache_rejects_cut_older_than_clip(self, tmp_root: Path, monkeypatch) -> None:
+        """第一阶段重跑会按新检测结果重写集锦，配方标记却不变。
+
+        标记只覆盖渲染参数，看不出源集锦换了内容，所以成片比集锦旧就必须重做；
+        否则"挪走清单强制重检测"会让二阶段静默留在旧成片上。
+        """
+        import os
+
+        from icon_detect.montage import layout
+
+        vo = layout.build_video_output(tmp_root, "v4")
+        current = layout.autocut_recipe_tag(speed=1.45, cut_value=113, fade_sec=15.0)
+        monkeypatch.setattr(layout, "read_recipe_tag", lambda p: current)
+
+        _touch(vo.clip)
+        _touch(vo.cut)
+        assert layout.autocut_cached(vo, recipe=current)
+
+        # 集锦被重写（成片还是旧的）：未命中
+        clip_newer = vo.cut.stat().st_mtime + 60
+        os.utime(vo.clip, (clip_newer, clip_newer))
+        assert not layout.autocut_cached(vo, recipe=current)
+
+        # 成片按新集锦重做完（比集锦新）：恢复命中
+        cut_newer = clip_newer + 60
+        os.utime(vo.cut, (cut_newer, cut_newer))
+        assert layout.autocut_cached(vo, recipe=current)
+
 
 class TestAutocutRecipeTag:
     def test_tag_includes_version_and_params(self) -> None:
@@ -223,18 +251,52 @@ class TestStageRecipeSource:
         assert f"speed={DEFAULT_SPEED:g}" in tag
 
     def test_pad_direction_enters_recipe(self, tmp_path) -> None:
-        """补长策略进配方标记：清单 beat.pad 优先，缺失时用命令行值；都没有就不写。"""
+        """补长策略如实进配方标记：只认清单里的 beat.pad，缺失就不写。"""
         from icon_detect.cli.handlers import _stage_recipe
 
         beat = {"bpm": 124.46, "beats": 4, "base_sec": 2.8, "speed": 1.452033}
         vo = self._vo(tmp_path / "manifest_pad", {"segments": [], "beat": {**beat, "pad": "tail"}})
         assert "pad=tail" in _stage_recipe(vo)
 
-        vo2 = self._vo(tmp_path / "cli_pad", {"segments": [], "beat": dict(beat)})
-        assert "pad=borrow" in _stage_recipe(vo2, pad="borrow")
+        vo2 = self._vo(tmp_path / "borrow_pad", {"segments": [], "beat": {**beat, "pad": "borrow"}})
+        assert "pad=borrow" in _stage_recipe(vo2)
 
+        # v7 之前的清单没有 pad 字段：不写，也不能拿命令行默认值顶上，
+        # 否则旧垫片内容会被标成新策略、第二阶段缓存从此一直命中。
         vo3 = self._vo(tmp_path / "no_pad", {"segments": [], "beat": dict(beat)})
         assert "pad=" not in _stage_recipe(vo3)
+
+    def test_render_writes_same_tag_as_cache_check(self, tmp_path) -> None:
+        """渲染写进 mp4 的标记必须与缓存比对算出来的一致，否则每轮都会重渲染。"""
+        from icon_detect.autocut.manifest import ManifestInfo
+        from icon_detect.autocut.pipeline import AutoCutPlan
+        from icon_detect.cli.handlers import _stage_recipe
+
+        beat = {"bpm": 124.46, "beats": 4, "base_sec": 2.8, "speed": 1.452033, "pad": "borrow"}
+        vo = self._vo(tmp_path, {"segments": [], "beat": beat})
+        plan = AutoCutPlan(
+            video=vo.clip,
+            output=vo.cut,
+            manifest=ManifestInfo(
+                path=vo.manifest,
+                tail_start_sec=None,
+                missile_span=None,
+                beat_speed=beat["speed"],
+                beat_bpm=beat["bpm"],
+                beat_beats=beat["beats"],
+                beat_base_sec=beat["base_sec"],
+                beat_pad=beat["pad"],
+            ),
+            fps=60.0,
+            total_frames=60,
+            split_sec=0.0,
+            split_frame=0,
+            cut_result=None,
+            align_result=None,
+            cut_frame=60,
+            speed=beat["speed"],
+        )
+        assert plan.recipe == _stage_recipe(vo)
 
     def test_beat_pad_round_trips_through_manifest(self, tmp_path) -> None:
         """save_clip_manifest 写 beat.pad，load_manifest 原样读回（老清单为 None）。"""
