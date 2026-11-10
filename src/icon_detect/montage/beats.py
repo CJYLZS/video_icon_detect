@@ -34,6 +34,17 @@
 3. 没有下一段（正文最后一段）就借不到 -> 保持原长标 `unfilled`，由调用方把尾段起点
    后移、让出空间后重试；这时尾段变短、这一段的结尾补上那 `need` 秒（末段唯一可行的补法）。
 
+**下一段是导弹片段时例外**：不从导弹的开头借，改回"接在本段结尾之后"（与
+`policy="tail"` 同一条路径，计入 `padded_before_missile`）。导弹片段的开头是
+发射瞬间之前的走位/开镜，属于这一段自己的起手；把这截借给前一段，等于把导弹的
+起手剪掉、让它在拍点上直接落地，画面和落地点都对不上。空档不够补时仍按第 2 条
+并入下一段。
+
+**导弹接导弹时一律不补长**（本段是导弹、下一段也是导弹，计入 `missile_run_unpadded`）：
+既不往后补、也不向下一段借，保持自然长度。往后补吃的是"这一枚炸完之后"的画面，
+和本段内容重复；向下一段借吃的又是另一枚导弹的起手。两枚导弹连排本身就是连续
+飞行画面，硬凑拍组只会在两枚之间插进不相干的一截，不如让它脱拍。
+
 **不是"接在本段结尾往后补"**（那正是要改掉的旧做法，仍可用 `policy="tail"` 复现）：
 紧接本段结尾的那 1.8s 是击杀之后的空镜（收枪、跑位），一半以上的时长停在动作之后。
 
@@ -67,11 +78,14 @@
 
 **前置导弹副本**（片头播的那一份）单独走 `quantize_isolated`：它的播放序下一项是正文第一段，
 所以借的是"正文第一段起点之前"的那一截，而不是源时间上离它最近的那块画面（导弹通常在片尾、
-正文在片头，按源时间去借会借到片尾的结算界面）。借不到就地往后补。
+正文在片头，按源时间去借会借到片尾的结算界面）。借不到就地往后补；播放序下一项也是导弹时
+同样不补长。
 
 ## 两种补长策略（`policy` 参数）
 
-- `borrow`（默认）：见上，借下一段开头之前的一截。
+- `borrow`（默认）：见上，借下一段开头之前的一截；下一段是导弹片段时退回 `tail`，
+  接在本段结尾之后（见上「下一段是导弹片段时例外」）；导弹接导弹时两样都不做，
+  整段保持自然长度（见上「导弹接导弹时一律不补长」）。
 - `tail`：旧行为，接在本段结尾往后补，空档不够就并下一段。回滚与对照用。
 
 ## 为什么补长必须发生在第一阶段
@@ -101,6 +115,10 @@ DEFAULT_PAD_POLICY = "borrow"
 # 播放、源区间紧贴后一段的开头。导出/清单把它当成独立的一段（因为源区间不连续，
 # 必须单独切一次），但记账时不算成一段集锦（见 ClipPlan.clip_count）。
 LEAD_TYPE = "lead"
+
+# 导弹片段（planner 里 type="missile"）。它的开头是发射瞬间之前的走位/开镜，
+# 不从它身上借补长，见模块 docstring「下一段是导弹片段时例外」。
+MISSILE_TYPE = "missile"
 
 
 def _validate_policy(policy: str) -> str:
@@ -176,6 +194,8 @@ class QuantizeStats:
     aligned: int = 0  # 本来就对齐，无需补长
     borrowed: int = 0  # 默认策略：从下一段开头之前借来补长
     padded_tail: int = 0  # tail 策略：接在本段结尾往后补
+    padded_before_missile: int = 0  # borrow 策略下下一段是导弹：退回接在本段结尾之后
+    missile_run_unpadded: int = 0  # 导弹接导弹：两样都不补，保持自然长度
     merged: int = 0  # 空档不够借，并入下一段一起补
     unfilled: int = 0  # 借不到又没下一段可并（只可能是末段），交给调用方处理
     added_sec: float = 0.0  # 补长共引入的源时长
@@ -187,6 +207,10 @@ class QuantizeStats:
         ]
         if self.padded_tail:
             parts.append(f"尾补 {self.padded_tail}")
+        if self.padded_before_missile:
+            parts.append(f"导弹前尾补 {self.padded_before_missile}")
+        if self.missile_run_unpadded:
+            parts.append(f"导弹连排不补 {self.missile_run_unpadded}")
         if self.merged:
             parts.append(f"合并 {self.merged}")
         if self.unfilled:
@@ -240,6 +264,9 @@ def quantize_sequence(
 
     `policy="tail"` 是旧行为：把 `need` 秒直接接在本段结尾之后（击杀之后是空镜）。
 
+    导弹接导弹（本段与下一段都是 `missile`）不补长：两种补法都会吃到不该吃的画面，
+    整段保持自然长度并计入 `missile_run_unpadded`。
+
     `left_bound` 只用于语义完整（本实现不会向左扩，补长永远往右/往后取），
     `right_bound` 是硬右边界（通常是尾段起点）。借来的垫片不会越过 right_bound，
     也不会与任何片段重叠。
@@ -276,6 +303,19 @@ def quantize_sequence(
             continue
 
         nxt = work[i + 1] if i + 1 < len(work) else None
+        if (
+            policy == "borrow"
+            and kind == MISSILE_TYPE
+            and nxt is not None
+            and nxt[2] == MISSILE_TYPE
+        ):
+            # 导弹接导弹：往后补吃的是这一枚炸完之后的画面（和本段重复），向下一段借
+            # 吃的是另一枚的起手（见模块 docstring「下一段是导弹片段时例外」）。两样
+            # 都不做，保持自然长度，宁可脱拍。
+            out.append(LabeledTimeRange(start, end, kind, ocr_end_sec=anchor))
+            stats.missile_run_unpadded += 1
+            i += 1
+            continue
         # 补长的空间：本段终点到"下一段起点（或右边界）"之间的空档。
         # 两种策略用的是同一段空档，区别只在取哪一侧：
         #   borrow -> 取紧贴下一段起点的那一截（下一击的铺垫）
@@ -285,15 +325,23 @@ def quantize_sequence(
 
         if room >= add - _EPS:
             stats.added_sec += add
-            if policy == "borrow" and nxt is not None:
+            borrow = policy == "borrow" and nxt is not None
+            if borrow and nxt[2] == MISSILE_TYPE:
+                # 下一段是导弹：它开头那截是发射前的走位/开镜，属于导弹自己的起手，
+                # 借给前一段等于把它剪掉；退回"接在本段结尾之后"。
+                borrow = False
+                stats.padded_before_missile += 1
+            if borrow:
                 out.append(LabeledTimeRange(start, end, kind, ocr_end_sec=anchor))
                 out.append(_lead(LabeledTimeRange, limit - add, limit))
                 stats.borrowed += 1
             else:
-                # tail 策略，以及"没有下一段"的末段：只能把 need 直接接在本段结尾
-                # 之后。末段吞掉的是尾段的开头，调用方随后把尾段起点后移、尾段变短。
+                # tail 策略、"下一段是导弹"、以及"没有下一段"的末段：只能把 need
+                # 直接接在本段结尾之后。末段吞掉的是尾段的开头，调用方随后把尾段
+                # 起点后移、尾段变短。
                 out.append(LabeledTimeRange(start, end + add, kind, ocr_end_sec=anchor))
-                stats.padded_tail += 1
+                if nxt is None or policy == "tail":
+                    stats.padded_tail += 1
             i += 1
             continue
 
@@ -330,6 +378,7 @@ def quantize_isolated(
     stats: QuantizeStats | None = None,
     policy: str = DEFAULT_PAD_POLICY,
     next_start: float | None = None,
+    next_type: str | None = None,
 ) -> list:
     """对单个区间量化，返回 [本段] 或 [本段, 借来的垫片]。
 
@@ -340,6 +389,9 @@ def quantize_isolated(
     起点）：导弹一般落在片尾、正文却从片头开始，源时间顺序和播放序无关。
     默认策略下这 `need` 秒取 `[next_start - need, next_start]`——与下一段源时间
     连续、播放上无缝，和其它片段借"下一段开头"的规则一致。
+    `next_type` 是同一项的类型：是导弹（片头连续两份副本时）就整段不补长——
+    既不借它的开头、也不往后补，保持自然长度（见模块 docstring「导弹接导弹时
+    一律不补长」）。
 
     **不要**在没给 `next_start` 时退回"源时间上最近的障碍 / 视频末尾"去找空间：
     1115 实测那样会借到片尾的结算界面（`[490.24, 491.04]`，胜利战绩 + 返回大厅
@@ -375,7 +427,16 @@ def quantize_isolated(
             o.start_sec < b - _EPS and o.end_sec > a + _EPS for o in obstacles
         )
 
-    if policy == "borrow" and next_start is not None:
+    borrow_blocked_by_missile = (
+        policy == "borrow" and next_start is not None and next_type == MISSILE_TYPE
+    )
+    if borrow_blocked_by_missile and r.type == MISSILE_TYPE:
+        # 播放序下一项也是导弹：不借、也不往后补，保持自然长度（见模块 docstring
+        # 「导弹接导弹时一律不补长」）。往右扩会压到正文那份导弹的源区间，
+        # 等于把同一段飞行画面再播一遍。
+        stats.missile_run_unpadded += 1
+        return [r]
+    if policy == "borrow" and next_start is not None and not borrow_blocked_by_missile:
         lead_start = next_start - add
         if _free(lead_start, next_start):
             stats.added_sec += add
@@ -384,7 +445,11 @@ def quantize_isolated(
 
     if _free(end, end + add):
         stats.added_sec += add
-        stats.padded_tail += 1
+        if borrow_blocked_by_missile:
+            # 播放序的下一项是导弹：它的开头是起手，不借；就地往后补。
+            stats.padded_before_missile += 1
+        else:
+            stats.padded_tail += 1
         return [_rebuilt(r, end=end + add)]
 
     stats.unfilled += 1

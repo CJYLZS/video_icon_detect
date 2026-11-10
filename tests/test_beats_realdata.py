@@ -75,19 +75,22 @@ def _body_ranges(path: Path) -> tuple[list[LabeledTimeRange], float, float]:
     data = json.loads(path.read_text(encoding="utf-8"))
     src_dur = float(data["source_duration_sec"])
     tail_start = max(0.0, src_dur - TAIL_SEC)
-    segs = [s for s in data["segments"] if s.get("type") != "tail"]
+    # 垫片（type="lead"）是前一段的补长，不属于正文区间：它紧跟在本段之后、
+    # 源区间却贴着下一段起点，混进正文会让"按源时间排序"把它排到片头去。
+    segs = [s for s in data["segments"] if s.get("type") not in ("tail", "lead")]
 
-    counts = Counter(
-        (s["source"]["start_sec"], s["source"]["end_sec"]) for s in segs
-    )
-    seen: set[tuple[float, float]] = set()
-    body = []
-    for s in segs:
-        key = (s["source"]["start_sec"], s["source"]["end_sec"])
-        if counts[key] > 1 and key not in seen and not body:
-            seen.add(key)  # 开头的前置副本
-            continue
-        body.append(s)
+    # 开头的导弹副本按播放序排在最前、源起点与正文里的导弹段相同（量化后长度可能
+    # 不同，旧清单里两段区间甚至完全一致）；尾部越界的导弹有几段就有几个副本。
+    # 不排除就会把"故意的重复播放"当成量化引入的重叠。
+    while segs and segs[0].get("type") == "missile":
+        first_start = float(segs[0]["source"]["start_sec"])
+        if not any(
+            abs(float(s["source"]["start_sec"]) - first_start) < 1e-3 for s in segs[1:]
+        ):
+            break
+        segs = segs[1:]
+
+    body = list(segs)
 
     body.sort(key=lambda s: s["source"]["start_sec"])
     ranges = [

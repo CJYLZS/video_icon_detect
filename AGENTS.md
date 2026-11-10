@@ -162,7 +162,7 @@ python main.py clip-batch --input-dir data/test/input --output-dir data/test/out
 关键规则（不要回退）：
 - **缓存默认开启**：第一阶段成片+清单同时存在才跳过检测导出（只 mp4 无 json 视为不完整，会重跑）。`--force` 忽略全部缓存强制重做。候选扫描独立缓存，源文件或配置变化后自动重扫；旧结果完成替换时归档。
 - **第二阶段缓存看渲染配方标记，不只看文件存在**（`montage/layout.py`）：成片渲染时把 `autocut-v<N>;speed=..;[bpm=..;beats=..;base=..;]cut=..;fade=..` 写进 mp4 的 `comment` metadata（`-metadata comment=`），`autocut_cached` 用 ffprobe 读回比对，不一致就自动重做。
-  - `AUTOCUT_RECIPE_VERSION` 是手工维护的常量：**滤镜语义或片段长度规则每次实质变更都要 +1**，否则旧成片会被误判为可复用。当前 v7；v1~v6 的成片一律判为过期。
+  - `AUTOCUT_RECIPE_VERSION` 是手工维护的常量：**滤镜语义或片段长度规则每次实质变更都要 +1**，否则旧成片会被误判为可复用。当前 v9；v1~v8 的成片一律判为过期。
   - 参数部分覆盖 `--speed`/`--cut-value`/`--fade-sec` 变更；**有 `beat` 段时还要覆盖 `bpm`/`beats`/`base`**——三者决定第一阶段量化出的片段长度，speed 只是它们的推导结果，只比 speed 无法区分"换了 BPM 但倍速碰巧相同"。补长策略 `--beat-pad` 连同清单里的 `beat.pad` 一起写进标记（`pad=…`），换方向后第二阶段同样判过期。
   - 主流程侧走 `handlers._stage_recipe(vo)`：倍速按该视频的清单算（无节拍信息回退 `DEFAULT_SPEED`），cut_value/fade_sec 用 `inspect` 取 `plan_autocut` 的签名默认值，**不要在别处硬编码**（改了默认值而比对仍用旧值 = 静默失配）。
   - 无标记的历史成片 `read_recipe_tag` 返回 `None`，一律视为过期。
@@ -199,6 +199,8 @@ speed         = base_sec / quantum = base_sec * bpm / (beats * 60)
 - **量化必须发生在第一阶段**（`build_clip_plan`，`trim_ranges_overlapping_tail` 之后、`append_video_tail` 之前）。第二阶段拿到的是拼好的成片，段间紧邻、没有源画面可取，补长只能在源视频上重新取帧。
 - **默认借"下一段开头之前的那一截"（`--beat-pad borrow`）**：某段差 `need` 秒时，从**下一段起点之前**取出 `[下一段起点-need, 下一段起点]`，作为一段垫片接在**本段之后**播放。本段自身起止都不动（击杀位置不变），借来的那截紧贴下一段——播放上是连续的，于是补出来的时长变成**下一击的走位/开镜**，而不是击杀之后盯着空镜。
   - 空档（本段末尾 → 下一段起点）不足 `need` 时借不到（再往前会撞上本段自己的画面）-> **并入下一段**重新量化，再和再下一段做同样的事（可以连锁），这就是"合并两个片段成一个、继续往下算"；
+  - **下一段是导弹片段时不借**：改回"接在本段结尾之后"（与 `tail` 同一条路径，统计记 `导弹前尾补`）。导弹片段的开头是发射前的走位/开镜、属于它自己的起手，借给前一段等于把导弹的起手剪掉；片头那份副本（`quantize_isolated`）的 `next_type` 是导弹时同理。空档连尾补也不够时仍按上一条并入下一段；
+  - **导弹接导弹时两样都不补**（本段与下一段都是导弹，统计记 `导弹连排不补`）：既不往后补、也不向下一段借，整段保持自然长度并脱拍。往后补吃的是这一枚炸完之后的画面（和本段重复），向下一段借吃的又是另一枚的起手；两枚导弹连排本身就是连续飞行画面，硬凑拍组只会在中间插进不相干的一截。片头导弹副本 + 正文第一段是导弹就属于这一类（`quantize_isolated` 直接原样返回）；
   - **垫片不是独立一段**（清单里 `type="lead"`，`ClipPlan.clip_count` 不计它）：源区间与本段不连续，导出时必须单独切一刀，但记账上属于前一段的补长；
   - **为什么不会影响下一段**：这 `need` 秒记在前一段名下，下一段的源区间、长度、击杀在段内的位置（2.8s 片段恒为段首后 2.0s / 71%）全都不变，起点照样落在拍组边界上；垫片与下一段源时间连续、播放无缝，所以多出来的时长实际上就是"下一段开头"的画面。**不要**为了省这一刀把垫片并进下一段的区间（那会把下一段撑成非整数拍组，节奏才真的错位）；
   - **切点**：本段结尾（本段 → 垫片）是单元内切点，落在拍点之前——本段自然长度本来就不是整数拍组，这正是要补的原因；单元之间（下一段起点）仍精确落在拍组上。代价只是"跳进下一击铺垫的那一刀提前了 `need` 秒"；
@@ -214,11 +216,11 @@ speed         = base_sec / quantum = base_sec * bpm / (beats * 60)
 - 约束（`quantize_sequence` 保证）：补长只用相邻片段之间的空隙，**量化后任意两段源区间不得重叠**（否则同一段画面播两遍）；正文不越过尾段起点。
 - **尾段不参与约束**：它原速播放。开头的**前置导弹副本**用 `quantize_isolated`，补长空间按"其他所有区间"算（垫片不得与任何区间重叠，含副本自己）。补长方向同样是"借下一段开头"，但副本在**播放序**上的下一项是正文第一段：导弹一般落在片尾、正文却从片头开始，源时间顺序和播放序无关，所以借的是 `[正文第一段起点-need, 正文第一段起点]`，播放上与正文第一段无缝。
   - **不要**按源时间找邻居、更不要退到"视频末尾"那块空间去借。1115 实测：副本 16.0s 差 0.8s，按源时间取邻居会借到片尾结算界面的 `[490.24, 491.04]`——0.8s 胜利战绩 + 返回大厅倒数被剪进片头，和尾段还重复播一遍。清单里副本是首段、垫片紧随其后，**拼接时不要再按源时间排序**（垫片源区间可能比副本靠前得多，排序会把它挪到片头最前面）。
-  - 借不到（没有正文 / 那一截被占 / 会越过片头）就地往后补；就地也压到别人身上才保持原长并标 `unfilled`——副本没有合并分支（并进来会把别人的画面收进片头），它又是 BGM 落地对齐的锚点，宁可脱拍也不动它的起点。
+  - 借不到（没有正文 / 那一截被占 / 会越过片头）就地往后补；播放序下一项也是导弹时既不借也不补，原样返回；就地也压到别人身上才保持原长并标 `unfilled`——副本没有合并分支（并进来会把别人的画面收进片头），它又是 BGM 落地对齐的锚点，宁可脱拍也不动它的起点。
 - 量化结果写进清单的 `beat` 段（`bpm`/`beats`/`base_sec`/`quantum_sec`/`speed` + `pad` 策略留痕），第二阶段据此取倍速，所以整条链路只需要一个全局倍速，不必逐段变速。
 - 真实数据（`2026.11` 里唯一未量化过的 1101–1107，282 个正文片段；`python output/tmp/beats_probe/validate_manifests.py --natural` 离线复算，不跑检测）：天然对齐 230；需要补长 43 段（补量中位 1.4s、p90 2.1s、最大 2.5s），其中**借下一段开头 41 段 / 末段往右补 2 段**，合并 9 次，补不齐 0；补长合计 47.70s；违规（未对齐/重叠/越界）0；最长单元 22.40s（那本身就是一段 20.9s 的导弹素材，8 拍组）。`tail` 策略与借补的段数、合并数相同——两种写法吃的是同一段空档，区别只在取紧贴本段结尾那一截、还是紧贴下一段起点那一截（前者是击杀后的空镜，后者是下一击的铺垫）。
 - **离线验证优先**：这套算法只依赖清单里的源区间，改方向/阈值时用上面那个脚本即可，不需要重新检测、解码视频（一次真实检测约 6 分钟/期，纯属浪费）。
-- 回归测试：`tests/test_beats.py`（合成用例：`TestBorrowPolicy` / `TestTailPolicy` / `TestInvariants` / `TestQuantizeIsolated`）+ `tests/test_beats_realdata.py`（直接读 11 月清单：单元对齐/不重叠/边界/总量不回缩/起点不动/垫片贴住下一段起点，素材盘不在时跳过）+ `TestTailBeatInteraction`（尾段与节拍交互的端到端行为，含"中段借补 + 垫片单独成段"）。
+- 回归测试：`tests/test_beats.py`（合成用例：`TestBorrowPolicy`（含"下一段是导弹退回尾补""导弹前空档不够仍合并""导弹接导弹两样都不补"）/ `TestTailPolicy` / `TestInvariants` / `TestQuantizeIsolated`（含 `next_type` 是导弹时原样返回不补长））+ `tests/test_beats_realdata.py`（直接读 11 月清单：单元对齐/不重叠/边界/总量不回缩/起点不动/垫片贴住下一段起点，素材盘不在时跳过）+ `TestTailBeatInteraction`（尾段与节拍交互的端到端行为，含"中段借补 + 垫片单独成段"）。
 
 ## 封面选取（手动触发）
 
@@ -261,7 +263,7 @@ python tools/classify_dir.py data/test -o output/roi_results --save-roi
 
 ## Development
 
-- **Tests**: `pytest tests/ -q -p no:cacheprovider` (241 tests: 16 CLI mode + 38 auto-cut (cut-button/filter-graph/recipe/manifest/suffix-resolution/OCR 锚点透传) + 78 main-pipeline layout/recipe-cache/stats-parser/map-correction/tail-overlap-dedup/归一化起点/尾段与节拍交互/导弹图标重叠合并/落地 OCR 消失判定 + 38 节拍量化 + 11 节拍真实数据 + 7 cover-candidate + 53 cover-review; the cache plugin is blocked by the file sandbox).
+- **Tests**: `pytest tests/ -q -p no:cacheprovider` (245 tests: 16 CLI mode + 38 auto-cut (cut-button/filter-graph/recipe/manifest/suffix-resolution/OCR 锚点透传) + 78 main-pipeline layout/recipe-cache/stats-parser/map-correction/tail-overlap-dedup/归一化起点/尾段与节拍交互/导弹图标重叠合并/落地 OCR 消失判定 + 42 节拍量化 + 11 节拍真实数据 + 7 cover-candidate + 53 cover-review; the cache plugin is blocked by the file sandbox).
 - **Dependencies**: managed via `uv pip install`. `requirements.txt` lists 6 packages (opencv-python, numpy, torch, rapidocr, onnxruntime, pytest).
 - GPU (CUDA) is optional; PyTorch falls back to CPU.
 - Template files live in `template/` and are required for detection. `template/icon_classifier.pt` is optional but required for the default classifier-only mode.

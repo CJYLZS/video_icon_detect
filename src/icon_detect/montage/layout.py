@@ -27,7 +27,9 @@ from pathlib import Path
 #   v5: 与尾段重叠的导弹片段，片头副本也一并丢弃（此前只丢正文那份，片头仍重复播放）
 #   v6: 补长方向改为"向前补"（head_merge，未发布）
 #   v7: 补长改为借"下一段起点之前的一截"（borrow），片段内容与 v1~v6 不同
-AUTOCUT_RECIPE_VERSION = 7
+#   v8: 下一段是导弹片段时不再向它借开头，改回接在本段结尾之后（片段长度随之不同）
+#   v9: 导弹接导弹时既不往后补也不借（整段保持自然长度），片段长度随之不同
+AUTOCUT_RECIPE_VERSION = 9
 
 # 内嵌标记的前缀，便于从 comment 里辨识（用户自己写的 comment 不会被误判）
 _RECIPE_PREFIX = "autocut-v"

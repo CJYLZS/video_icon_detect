@@ -212,6 +212,46 @@ class TestBorrowPolicy:
                 assert lead.end_sec <= nxt[0].start_sec + 1e-9
                 assert lead.start_sec >= body.end_sec - 1e-9
 
+    def test_does_not_borrow_from_a_missile_segment(self) -> None:
+        """下一段是导弹：不借它的开头（那是导弹的起手），改接在本段结尾之后。"""
+        rs = [_r(10.0, 14.9), _r(40.0, 42.8, "missile")]
+        stats = QuantizeStats()
+        out = quantize_sequence(rs, grid=self.grid, right_bound=100.0, stats=stats)
+        assert [r.type for r in out] == ["knockdown", "missile"]
+        assert out[0].start_sec == pytest.approx(10.0)
+        assert out[0].end_sec == pytest.approx(15.6)  # 4.9 -> 5.6，补在本段结尾
+        assert out[1].start_sec == pytest.approx(40.0)  # 导弹自己整段不动
+        assert out[1].end_sec == pytest.approx(42.8)
+        assert stats.borrowed == 0
+        assert stats.padded_before_missile == 1
+        assert stats.padded_tail == 0
+
+    def test_missile_next_without_room_still_merges(self) -> None:
+        """下一段是导弹且空档不够：仍按"并入下一段"处理，不额外开分支。"""
+        rs = [_r(10.0, 14.9), _r(15.2, 18.0, "missile")]
+        stats = QuantizeStats()
+        out = quantize_sequence(rs, grid=self.grid, right_bound=100.0, stats=stats)
+        assert stats.merged == 1
+        assert len(out) == 1
+        assert out[0].type == "missile"  # 合并后类型取导弹
+        assert out[0].start_sec == pytest.approx(10.0)
+        assert out[0].end_sec == pytest.approx(18.4)  # 8.0s -> 8.4s
+
+    def test_missile_then_missile_takes_no_pad(self) -> None:
+        """导弹接导弹：既不借下一段的开头，也不往后补，保持自然长度（宁可脱拍）。"""
+        rs = [_r(10.0, 24.9, "missile"), _r(40.0, 45.6, "missile")]
+        stats = QuantizeStats()
+        out = quantize_sequence(rs, grid=self.grid, right_bound=100.0, stats=stats)
+        assert [r.type for r in out] == ["missile", "missile"]
+        assert out[0].start_sec == pytest.approx(10.0)
+        assert out[0].end_sec == pytest.approx(24.9)  # 14.9s 不动：差 1.9s 也不补
+        assert out[1].end_sec == pytest.approx(45.6)  # 第二段本来就对齐，不参与
+        assert stats.missile_run_unpadded == 1
+        assert stats.borrowed == 0
+        assert stats.padded_before_missile == 0
+        assert stats.padded_tail == 0
+        assert stats.added_sec == 0.0
+
     def test_stats_accounting(self) -> None:
         rs = [_r(10.0, 14.9), _r(40.0, 42.8)]
         stats = QuantizeStats()
@@ -429,6 +469,28 @@ class TestQuantizeIsolated:
         assert len(out) == 1
         assert out[0].start_sec == pytest.approx(10.0)
         assert out[0].end_sec == pytest.approx(15.6)
+
+    def test_does_not_pad_when_next_item_is_a_missile(self) -> None:
+        """播放序下一项也是导弹：不借它的开头，也不往后补，整段保持原长。"""
+        prefix = _r(10.0, 14.9, "missile")
+        obstacles = [prefix, _r(40.0, 44.9, "missile")]
+        stats = QuantizeStats()
+        out = quantize_isolated(
+            prefix,
+            grid=self.grid,
+            obstacles=obstacles,
+            left_bound=0.0,
+            right_bound=100.0,
+            stats=stats,
+            next_start=40.0,
+            next_type="missile",
+        )
+        assert stats.borrowed == 0
+        assert stats.padded_before_missile == 0
+        assert stats.missile_run_unpadded == 1
+        assert len(out) == 1
+        assert out[0].start_sec == pytest.approx(10.0)
+        assert out[0].end_sec == pytest.approx(14.9)
 
     def test_never_overlaps_obstacles(self) -> None:
         prefix = _r(10.0, 14.9, "missile")

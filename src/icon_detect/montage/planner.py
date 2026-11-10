@@ -505,9 +505,14 @@ def build_clip_plan(
                  else (trimmed_body[0].start_sec if trimmed_body else None))
                 for i in range(len(m_clips))
             ]
+            successor_types = [
+                (m_clips[i + 1].type if i + 1 < len(m_clips)
+                 else (trimmed_body[0].type if trimmed_body else None))
+                for i in range(len(m_clips))
+            ]
             m_clips = [
                 piece
-                for c, nxt in zip(m_clips, successors)
+                for c, nxt, nxt_type in zip(m_clips, successors, successor_types)
                 for piece in quantize_isolated(
                     c,
                     grid=grid,
@@ -517,6 +522,7 @@ def build_clip_plan(
                     stats=stats,
                     policy=beat_pad,
                     next_start=nxt,
+                    next_type=nxt_type,
                 )
             ]
 
