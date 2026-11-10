@@ -87,13 +87,16 @@ video_icon_detect/
 │   ├── chatgpt_cover.mjs            # ChatGPT 网页版美化封面
 │   ├── bili_upload.mjs              # B 站投稿（读同级 标题.txt，缺失即失败）
 │   ├── update_history.mjs           # 拉取 B 站稿件管理，回写 docs/titles/历史标题.md
-│   └── stats/                       # 播放量取数与分析
-│       ├── fetch_stats.mjs          # Edge/CDP 拉全部稿件统计 -> stats_snapshot*.json
-│       ├── fetch_stats_cookie.mjs   # 降级通道（解 profile cookie 直连接口，仅 v10 cookie 有效）
-│       ├── dump_cookie_key.py       # 解 Local State 的 DPAPI 密钥（配合上一个）
-│       ├── refresh_stats_public.py  # 无登录态：公开 view 接口原地刷新既有快照（+ --extra-bvid 补新稿）
-│       ├── title_types.py           # 18 个标题类型归属 + 各类型最高播放标题（读 标题类型库.md 的定义）
-│       └── analyze_stats.py         # 分期/成熟度/闸门/档位/题材族报表（快照与基准日参数化）
+│   ├── stats/                       # 播放量取数与分析
+│   │   ├── fetch_stats.mjs          # Edge/CDP 拉全部稿件统计 -> stats_snapshot*.json
+│   │   ├── fetch_stats_cookie.mjs   # 降级通道（解 profile cookie 直连接口，仅 v10 cookie 有效）
+│   │   ├── dump_cookie_key.py       # 解 Local State 的 DPAPI 密钥（配合上一个）
+│   │   ├── refresh_stats_public.py  # 无登录态：公开 view 接口原地刷新既有快照（+ --extra-bvid 补新稿）
+│   │   ├── title_types.py           # 18 个标题类型归属 + 各类型最高播放标题（读 标题类型库.md 的定义）
+│   │   └── analyze_stats.py         # 分期/成熟度/闸门/档位/题材族报表（快照与基准日参数化）
+│   └── titles/                      # 标题出句（Python，手动触发）
+│       ├── gen_titles.py            # 提示词库各类型出句（`--review` 才加初筛；不分配、不写标题）
+│       └── prompt_all.md            # 提示词库（按 `# 类型名` 分段，唯一来源）
 ├── docs/                            # 说明与标题资料（索引见 docs/README.md）
 │   ├── publishing.md                # 封面生成 + 投稿流水线
 │   ├── cover-candidates.md          # JEV 候选封面扫描
@@ -233,12 +236,12 @@ speed         = base_sec / quantum = base_sec * bpm / (beats * 60)
 
 ## 标题命名（B站标题）
 
-技能 `.dsh/skills/bilibili-title-cover/SKILL.md`（工作区技能，会话技能目录里名为 `bilibili-title-cover`）是标题规则的事实来源：创作原则、语料池取法、14 天查重、编号格式都在技能正文里，**改规则改技能，不要在这里复制一份**。
+技能 `.dsh/skills/bilibili-title-cover/SKILL.md`（工作区技能，会话技能目录里名为 `bilibili-title-cover`）是标题规则的事实来源：创作原则、提示词库、14 天查重、编号格式都在技能正文里，**改规则改技能，不要在这里复制一份**。
 
 - 资料在 `docs/titles/`（`标题类型库.md` / `反向标题库.md` / `历史标题.md`）与 `docs/analytics/播放量分析.md`；索引见 `docs/README.md`。
 - 定稿 `标题.txt` 在**工作区之外**的 `F:\video_edit\final_backup\<年.月>\<MMDD>\`，只读不复制。查重必须遍历该根目录所有日期目录的 `标题.txt`，不能只读 `历史标题.md`。
 - **标题设计不读视频素材。** 不看视频、不抽帧、不看 `封面.jpg`、不读 `<MMDD>.json`、不量成片时长；击杀数、导弹发数、地图、胜负、时长都不进短句，也不据此选写作方向。该目录里参与标题的只有 `标题.txt`；`战局统计.txt` 仅用于写 `N杀！` 前缀时取「淘汰」数。
-- 标题按语料池写：取 `stats_snapshot_*.json` 里 `view >= 800` 的已发布标题作语料，剥掉击杀数前缀和栏目后缀，不带播放量交给 Qwen 网页版（`Qwen3.8-Omni-Flash`，内置浏览器）出句。语料池取法与网页版出句流程见技能正文。
+- 出句工具只做一件事：`python scripts/titles/gen_titles.py` 把 `scripts/titles/prompt_all.md` 的五种类型各发一次给 `gemini-4-argon`（每次 5 条）。**默认不做模型审查**：候选原样摆到会话里由用户挑，`--review` 才加一步 `deepseek-v4.1-flash` 初筛，且只作参考。模型固定；候选报告在 `.dsh/tmp/titles/`；接口 key 从环境变量 `AMR_API_KEY` 或仓库根目录 `.env` 读。查重、分配到哪一期、写 `标题.txt` 都在会话里做，工具不碰定稿目录。调用会收费，没有用户批准不跑真接口（`--dry-run` 只打印请求）。
 - 标题生成是**手动触发**的，不接在 `clip` / `clip-batch` 里；投稿工具（`scripts/bili_upload.mjs`）把同级 `标题.txt` 当外部输入，缺失即失败。
 - `node scripts/update_history.mjs`（`--fix` 回写，写入前备份 `.bak`）从 B 站稿件管理拉取真实标题/状态，同步 `docs/titles/历史标题.md`；时间统一按北京时间 GMT+8。脚本从自身位置解析工作区根目录，须在 `scripts/` 下运行。
 
@@ -264,7 +267,7 @@ python tools/classify_dir.py data/test -o output/roi_results --save-roi
 
 ## Development
 
-- **Tests**: `pytest tests/ -q -p no:cacheprovider` (247 tests: 16 CLI mode + 38 auto-cut (cut-button/filter-graph/recipe/manifest/suffix-resolution/OCR 锚点透传) + 80 main-pipeline layout/recipe-cache/stats-parser/map-correction/tail-overlap-dedup/归一化起点/尾段与节拍交互/导弹图标重叠合并/落地 OCR 消失判定 + 42 节拍量化 + 11 节拍真实数据 + 7 cover-candidate + 53 cover-review; the cache plugin is blocked by the file sandbox).
+- **Tests**: `pytest tests/ -q -p no:cacheprovider` (258 tests: 16 CLI mode + 38 auto-cut (cut-button/filter-graph/recipe/manifest/suffix-resolution/OCR 锚点透传) + 80 main-pipeline layout/recipe-cache/stats-parser/map-correction/tail-overlap-dedup/归一化起点/尾段与节拍交互/导弹图标重叠合并/落地 OCR 消失判定 + 42 节拍量化 + 11 节拍真实数据 + 7 cover-candidate + 53 cover-review + 11 标题工具（纯函数，不调接口）; the cache plugin is blocked by the file sandbox).
 - **Dependencies**: managed via `uv pip install`. `requirements.txt` lists 6 packages (opencv-python, numpy, torch, rapidocr, onnxruntime, pytest).
 - GPU (CUDA) is optional; PyTorch falls back to CPU.
 - Template files live in `template/` and are required for detection. `template/icon_classifier.pt` is optional but required for the default classifier-only mode.

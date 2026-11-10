@@ -7,6 +7,8 @@
 配套技能：`bilibili-title-cover`（工作区技能，位于 `.dsh/skills/bilibili-title-cover/SKILL.md`）。
 技能正文是规则的事实来源，下列文档是它读取的资料。
 
+出句工具：`python scripts/titles/gen_titles.py`（按提示词库各类型出句，默认不做模型初筛；不负责分配与写入），提示词库在 `scripts/titles/prompt_all.md`。候选在会话里由用户挑。调用会收费，先 `--dry-run` 看请求。
+
 - [标题类型库](titles/标题类型库.md)：句式类型与真实样本、每周轮换表
 - [反向标题库](titles/反向标题库.md)：按毛病分类的禁用表达与原因
 - [历史标题](titles/历史标题.md)：已发布、定时与本地定稿记录（发布时间均为北京时间 GMT+8）
