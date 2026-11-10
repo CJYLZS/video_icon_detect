@@ -143,6 +143,9 @@ const targetArgs = DIRS ? ['--dirs', DIRS] : ['--all'];
 log(`[0/2] 取计划：目录素材 + B 站稿件列表（连 :${BILI_PORT} 只读，不投稿）`);
 const planArgs = ['--root', ROOT_ARG, ...targetArgs, '--plan', '--json', '--with-scheduled', '--port', String(BILI_PORT)];
 if (TIME) planArgs.push('--time', TIME);
+// --force 必须同时传给计划阶段：bili_upload 在解析目标时也按本地投稿记录 .bili_uploaded.json 跳过目录，
+// 计划里被跳过的目录不会进 items，阶段2 的 --force 就永远没有对象可投（重投会变成「投稿完成 0 / 共 0」）。
+if (FORCE) planArgs.push('--force');
 const pr = await runNode(BILI, planArgs, { quiet: true });
 let plan = null;
 try { plan = JSON.parse(pr.out); } catch { /* 下面统一报错 */ }
@@ -302,7 +305,11 @@ for (const i of items) {
 }
 for (const s of plan.skipped) log(`  - ${s.name}  跳过：${s.why}`);
 const done = items.filter((i) => ['成功', '素材OK（未投稿）'].includes(i.uploadResult)).length;
-log(`\n投稿完成 ${done} / 共 ${items.length}${plan.skipped.length ? `，素材不齐 ${plan.skipped.length}` : ''}`);
+// 「已投稿过」是本地记录拦下的，不是素材不齐，别混进同一个计数里误导人
+const alreadyUp = plan.skipped.filter((s) => String(s.why).startsWith('已投稿过')).length;
+const notReady = plan.skipped.length - alreadyUp;
+log(`\n投稿完成 ${done} / 共 ${items.length}${notReady ? `，素材不齐 ${notReady}` : ''}`);
+if (alreadyUp) log(`${alreadyUp} 个目录已投稿过（本地 .bili_uploaded.json），要重投加 --force`);
 if (bad) log('有目录卡在失败/未确认：按上面的提示处理，重跑同一条命令即可续跑（投过的会被跳过）');
 
 process.exit(bad ? 2 : 0);
