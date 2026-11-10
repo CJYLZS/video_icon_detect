@@ -119,7 +119,17 @@ video_icon_detect/
 - **ROI constants** in `constants.py`: the icon is expected at 50% X, 55.5% Y of frame, ~4%×3% of frame size. Binary threshold is **205**.
 - Default match threshold: **0.75**, default classifier threshold: **0.8**.
 - **Video seeking** relies on `video/index.py` — builds an ffprobe PTS index cached to `output/video_index/` keyed by file path + mtime + size. Stale cache = wrong results if video file changes but index isn't rebuilt.
-- **Frame source** (`video/source.py`) handles both video (`FFmpegSource` pipe decode + `FrameSource` OpenCV) and image directories (`frame_XXXXX.jpg`). Supports `CAP_PROP_ORIENTATION_META` for smartphone videos.
+- **Frame source** (`video/source.py`) 有两条管道，都按帧号顺序读、跳过中间帧：
+  - `FFmpegSource`：搬整帧（bgr24），只在需要整帧的地方用（`infer` 画框/导出命中帧、`tools/profile_infer.py`）。
+  - `RoiPipeSource`：`-filter_complex` 把判定要用的 ROI 竖直拼成一条窄带（击倒图标，`--missile` 时再加导弹绿字），管道里没有整帧。主流程（`clip`/`clip-batch`）走这条：一期 500s 素材的判定阶段由此从 ~300s 降到 ~85s。
+  - **判定阶段不要改回整帧管道**：2360×1640@60fps 的源每解码帧 11.6MB，全帧管道一期要搬 340GB 以上，管道带宽（实测 1.28GB/s）成为瓶颈，比解码本身慢 4~5 倍（实测整帧 37.3s vs ROI 10.1s / 60s 窗口）。ROI 窄带每帧 0.1~0.2MB，此时才落在解码地板上。
+  - ROI 矩形取 `roi.even_rect`（把 `detect_roi_rect` 对齐到偶数并夹在画面内）：yuv420p 上 ffmpeg 的 `crop` 会自己把奇数偏移挪到偶数，画面静默平移 1px。整帧路径的 `crop_detect_roi` 用同一个函数，所以两条路径判定的是同一块像素。
+  - 管道内的帧号与 `config.indices` 一一对应（顺序读、按帧号跳过），`--fps` 只影响采样帧数；判定命中帧的帧号直接来自清单，不需要按管道输出顺序反推。
+  - **主流程默认 `--fps 60`**（`constants.DEFAULT_SAMPLE_FPS`）：解码成本按解码帧算、与采样率无关，采样只增加逐帧计算（500s 素材整片判定：10fps 77s、30fps 81s、60fps 95s），换来击倒图标起点误差 ≤16.7ms（源为 60fps，即逐帧覆盖）。**不要为了省时间降采样**：降采样会让击倒起点和导弹文字的起止帧都变粗。
+  - **分类器按批前向**（`classifier.classifier_probs`，`CLASSIFIER_BATCH=32`）：逐帧单样本前向的时间几乎全花在调用开销上（实测 0.53ms/帧 vs 批量 32 张 0.15ms/帧），判定循环先攒够一批再算，判定口径与逐帧完全相同（单测比对概率差 <1e-5）。
+  - **导弹 OCR 走线程池**（`MISSILE_OCR_BATCH=32`、`MISSILE_OCR_WORKERS=4`）：OCR 单帧 ~5.3ms，4 线程 2.84ms/帧；**每帧都判定，不跳帧**——降采样会让"后自动引爆"的起止帧漏掉，落地切镜锚点（`missile_ocr_end_sec`）跟着漂。
+  - 判定顺序与 `config.indices` 一致：批处理只是把同一批的 `FrameDetection` 攒齐再吐，读不出来的帧仍原位返回 `None`。
+- **Frame source 的方向**: `FrameSource`（OpenCV）只用于抽帧目录与需要定位的零散帧；`CAP_PROP_ORIENTATION_META` 只在这条路径上处理。
 - **Missile text OCR** (`detection/missile.py`) runs RapidOCR on a green-tinted ROI looking for "后自动引爆".
 
 ## auto-cut
@@ -137,7 +147,7 @@ Behavior (spec: `auto-cut.md`):
 4. Original audio is kept at its loudness (`amix normalize=0`, `alimiter` only for peak safety); BGM fades out over the last `--fade-sec` (15s). The suffix value travels through the manifest so stage 2 matches stage 1's configured pads: `save_clip_manifest` writes `missile_pad_after_sec` (only when `--missile` is on), `load_manifest` reads it back (**do not drop this line**: without it `--missile-pad-after` silently has no effect on stage 2, since `plan_autocut` only ever sees `None` and falls back), and `plan_autocut` resolves it as manifest value → explicit param → `constants.MISSILE_PAD_AFTER` (old manifests lack the field). A value that is missing, non-numeric, or `<= 0` stays `None` and falls back. `has_audio` (source has an audio track) and `has_bgm` (a second `-i` input exists) are **independent** flags in `build_filter_graph`: `--bgm none` on a video with audio keeps the original audio unmixed (`[fa]anull[aout]`) and must never emit `[1:a]`, or ffmpeg aborts with "Invalid file index 1 in filtergraph description".
 
 Rendering performance & fade (learned from real renders — do not regress):
-- Encoding defaults to `h264_nvenc -preset p7 -cq 18` + `-hwaccel cuda` when nvenc is available (RTX cards: ~55s wall for a 110s@60fps 2360x1640 clip vs several minutes of pegged CPU with libx264). `--cpu` forces libx264, `--gpu` errors if nvenc is missing.
+- Encoding defaults to `h264_nvenc -preset p5 -cq 18` + `-hwaccel cuda` when nvenc is available (RTX cards: 109s source → 77s 成片实测 36.3s wall，p7 要 47.5s 而两份成片帧数/时长完全一致、互相 PSNR 48.8dB；libx264 同片会打满 CPU 数分钟)。`--cpu` forces libx264, `--gpu` errors if nvenc is missing. 档位选择与实测见 `montage/exporter.py`、`## 主流程`：**不要退回 p7**。
 - Fade-out is NOT `afade` alone: built-in curves fail perceptually (`tri` linear drops only -5dB at midpoint — inaudible for the first half; `exp` hits silence at ~2/3 of the window). Actual shape = dB-linear ramp via `volume=volume='if(lt(t\,ST)\,1\,pow(10\,-RATE*(t-ST)/20))':eval=frame` (60dB over the fade window, constant -4dB/s at 15s) + `afade=t=out:st=end-1:d=1` for the final digital-zero ramp. Fade window always ends at output end and clamps to the full clip when the clip is shorter than `--fade-sec`.
 
 Coordinate-system rules (learned from real renders — do not regress):
@@ -151,8 +161,8 @@ Coordinate-system rules (learned from real renders — do not regress):
 `clip` / `clip-batch` 已集成 auto-cut，默认开启，全流程一条命令：
 
 ```
-python main.py clip --video <raw.mp4> --fps 10            # 默认输出 output/clips/<stem>/
-python main.py clip-batch --input-dir data/test/input --output-dir data/test/output --fps 10
+python main.py clip --video <raw.mp4>                    # 默认采样 60fps，输出 output/clips/<stem>/
+python main.py clip-batch --input-dir data/test/input --output-dir data/test/output
 ```
 
 输出布局（`montage/layout.py`）—— 每个输入视频一个独立目录，内含视频、清单、统计与候选封面：
@@ -171,7 +181,11 @@ python main.py clip-batch --input-dir data/test/input --output-dir data/test/out
   - 无标记的历史成片 `read_recipe_tag` 返回 `None`，一律视为过期。
   - **还要求成片不比集锦旧**（`cut.stat().st_mtime < clip.stat().st_mtime` 即重做）。配方标记只描述渲染参数，第一阶段重跑会按新的检测/量化结果重写 `<stem>.mp4`，标记却可能分毫不动（bpm/pad/speed 都没变）。只比标记的话，"挪走清单强制重检测"这类操作会让二阶段静默留在旧集锦剪出来的成片上；比 mtime 能兜住所有"一阶段重跑了"的路径，不必手动删 `_bgm.mp4`。
 - **容错**：批量模式下单视频第一阶段失败不中断后续视频；第二阶段失败只告警，保留已生成的集锦。
-- 编码加速对两阶段统一生效：`--gpu`/`--cpu` 三态覆盖（互斥），默认自动检测 nvenc → `h264_nvenc -preset p7 -cq 18` + `-hwaccel cuda`。
+- 编码加速对两阶段统一生效：`--gpu`/`--cpu` 三态覆盖（互斥），默认自动检测 nvenc → `h264_nvenc` + `-hwaccel cuda`。
+- **分段导出按段并行**（`montage/exporter.py`，`EXPORT_WORKERS=4`）：段与段的源区间互不重叠、彼此无依赖，一段就是一个独立 ffmpeg 进程，线程池直接并发跑（等子进程不占 GIL）；分发按段长从长到短，避免收尾只剩一段长活在单路上。nvenc 走 4 路（显卡 2 个编码引擎、驱动允许 8 个并发会话），**libx264 固定串行**（每进程已吃满 CPU 线程，多开只会抢核）。实测 41 段 / 277.6s 源（1125）：p5 下单路之外 2 路 54.9s、4 路 44.5s、6 路 42.9s，比串行 p7（151.7s）快 3.4 倍。切片编码档位是 **p5**（不是 p7）：同段 30.75s@cq18 实测 p7 16.8s / PSNR 47.06 / SSIM 0.9920、p6 9.8s / 47.03、p5 9.8s / 47.40 / 0.9925、p4 7.1s / 47.17 / 0.9920——档位之间画质差在噪声内，p7 只是慢 1.7 倍；`-rc-lookahead 0`/`-multipass` 关不关都不变（ffmpeg 里 multipass 默认就是 disabled），瓶颈是 p7 自带的分析工具。
+  - 并发数只跟编码器有关（`_worker_count`）：nvenc 4 路、libx264 1 路。**不要为了省内存把并发调到 1**，那等于回到串行。
+  - 切片仍按 `-r <fps> -fps_mode cfr` 输出：实测与 `-fps_mode passthrough` 帧数/时长完全一致（1628/1845 帧两段都相同）、速度也无差别，保留 cfr 保证成片是恒定帧率。
+  - 拼接仍是 `-c copy` + concat 列表，**不要改成重新编码**：分段已经是目标编码、帧率、分辨率，重编只会多一遍全片编解码。
 - `-o/--output` 与 batch 的 `--output-dir` 现在是**根目录**语义（其下建 `<stem>/` 子目录）；`--meta-json`/`--meta-dir`、`--segments-dir` 仍可选叠加。
 - **尾段去重（导弹区间盖住片尾时不要回退）**：尾段 = 源视频最后 `TAIL_APPEND_SEC`(20s)，由 `append_video_tail` 唯一承载。`build_clip_plan` 的顺序是：**先丢弃越界导弹**（`drop_missiles_overlapping_tail`）→ **再截击倒段**（`trim_ranges_overlapping_tail` 截到尾段起点，整段落在尾段内的直接删掉）→ **再节拍量化** → **最后追加尾段**。不这么做的话，同一段源画面会在前段（倍速）和尾段（原速）各播一次，表现为前段刚播完画面又倒回重放（实测导弹区间盖住片尾时倒回近 20s）。
   - 导弹与击倒的处理不同：导弹**整段丢弃**（截出来的半截导弹没内容），击倒**截到尾段起点**（裁剪不丢画面，被裁掉的部分正好由尾段覆盖）。
@@ -180,7 +194,7 @@ python main.py clip-batch --input-dir data/test/input --output-dir data/test/out
   - 量化把尾段起点后移时，`append_video_tail` 必须用**实际**尾段长度（`index.duration_sec - tail_start`），否则缩短不会生效。
   - 统计口径：`ClipPlan.tail_trimmed_segments`/`tail_trimmed_sec`、`tail_dropped_missiles`、`tail_shortened_sec`、`tail_start_sec`，写入 `--meta-json` 的 `summary.tail_overlap_trimmed_segments`/`tail_overlap_trimmed_sec`，并在规划阶段打印。
 - `--no-autocut` 只关闭 BGM 自动剪辑，统计和候选扫描仍执行；`--no-cover-candidates` 关闭候选扫描。标题生成、网页 ChatGPT 美化和上传均保持手动触发；发布工具优先读取同级 `封面.jpg`。组合入口和安全投稿规则见 `docs/publishing.md`。
-- **战局统计提取**（`autocut/summary.py`，独立于 auto-cut 阶段、有自己的缓存）：在尾段 0.5s 粗扫结算界面。识别特征 = 左上角含"模式"（如"突破模式—荣都战场"）+ 左下角 logo 模糊命中（美术字 OCR 常读作"平精美"，按 和平/平精/精英 双字匹配，举报/GAME 兜底）。统计块 ROI 约x[0.20,0.52] y[0.24,0.66]，按 OCR 几何行分组 + x 邻近配对解析；固定字段 积分/淘汰 的值在标签下一行，不定字段标签值同行。**必须解析出 积分/淘汰 之一才接受该帧**——结算流程有统计页→战绩表格页多页，表格页同样带模式/logo 特征，会误触发。已知限制：rec 偶发丢数字（"0点"读作"点"），放大也救不回，如实输出。
+- **战局统计提取**（`autocut/summary.py`，独立于 auto-cut 阶段、有自己的缓存）：在尾段 0.5s 粗扫结算界面。识别特征 = 左上角含"模式"（如"突破模式—荣都战场"）+ 左下角 logo 模糊命中（美术字 OCR 常读作"平精美"，按 和平/平精/精英 双字匹配，举报/GAME 兜底）。统计块 ROI 约x[0.20,0.52] y[0.24,0.66]，按 OCR 几何行分组 + x 邻近配对解析；固定字段 积分/淘汰 的值在标签下一行，不定字段标签值同行。**必须解析出 积分/淘汰 之一才接受该帧**——结算流程有统计页→战绩表格页多页，表格页同样带模式/logo 特征，会误触发。已知限制：rec 偶发丢数字（"0点"读作"点"），放大也救不回，如实输出。值格里混进被读成数字的图标时按空白切段取数字最多的一段（骷髅图标读作"3"、整格"3 87"→87）；输出的是屏幕读数，不猜真值。
 - **地图白名单纠错**：`summary.KNOWN_MAPS`（当前：荣都战场/沙漠绿洲/海湾基地，新图追加即可）。模式串按连字符（`-—－一`，OCR 常把 — 读作一）切出地图名，difflib 相似度对齐到白名单最近项（实测"茶都战场"→"荣都战场"）；相似度 <0.4 视为未知地图保留原样。
 - **OCR 引擎陷阱（不要回退）**：`detection.missile._get_ocr()` 是 `Global.use_det=False` 的**纯识别**引擎，只适合单行文本（倒数按钮/模式名/logo 单行 ROI）。多行文本块必须用 `autocut/summary._get_stats_engine()`（det+rec 完整管线），否则整图返回空。
 - 集锦导出的分段临时目录固定在 `output/tmp/kill_clips_*`（同盘 + 受限环境通常禁写平台 temp）。**不要用 `tempfile.mkdtemp`/`TemporaryDirectory`**：其 0o700 权限会让子进程 ffmpeg 打开目录内文件被拒（Permission denied）；用普通 `mkdir` + uuid 目录名，用完 `rmtree`。
@@ -223,7 +237,7 @@ speed         = base_sec / quantum = base_sec * bpm / (beats * 60)
   - 借不到（没有正文 / 那一截被占 / 会越过片头）就地往后补；播放序下一项也是导弹时既不借也不补，原样返回；就地也压到别人身上才保持原长并标 `unfilled`——副本没有合并分支（并进来会把别人的画面收进片头），它又是 BGM 落地对齐的锚点，宁可脱拍也不动它的起点。
 - 量化结果写进清单的 `beat` 段（`bpm`/`beats`/`base_sec`/`quantum_sec`/`speed` + `pad` 策略留痕），第二阶段据此取倍速，所以整条链路只需要一个全局倍速，不必逐段变速。
 - 真实数据（`2026.11` 里唯一未量化过的 1101–1107，282 个正文片段；`python output/tmp/beats_probe/validate_manifests.py --natural` 离线复算，不跑检测）：天然对齐 230；需要补长 43 段（补量中位 1.4s、p90 2.1s、最大 2.5s），其中**借下一段开头 41 段 / 末段往右补 2 段**，合并 9 次，补不齐 0；补长合计 47.70s；违规（未对齐/重叠/越界）0；最长单元 22.40s（那本身就是一段 20.9s 的导弹素材，8 拍组）。`tail` 策略与借补的段数、合并数相同——两种写法吃的是同一段空档，区别只在取紧贴本段结尾那一截、还是紧贴下一段起点那一截（前者是击杀后的空镜，后者是下一击的铺垫）。
-- **离线验证优先**：这套算法只依赖清单里的源区间，改方向/阈值时用上面那个脚本即可，不需要重新检测、解码视频（一次真实检测约 6 分钟/期，纯属浪费）。
+- **离线验证优先**：这套算法只依赖清单里的源区间，改方向/阈值时用上面那个脚本即可，不需要重新检测、解码视频（一次真实检测约 1.5 分钟/期，纯属浪费）。
 - 回归测试：`tests/test_beats.py`（合成用例：`TestBorrowPolicy`（含"下一段是导弹退回尾补""导弹前空档不够仍合并""导弹接导弹两样都不补"）/ `TestTailPolicy` / `TestInvariants` / `TestQuantizeIsolated`（含 `next_type` 是导弹时原样返回不补长））+ `tests/test_beats_realdata.py`（直接读 11 月清单：单元对齐/不重叠/边界/总量不回缩/起点不动/垫片贴住下一段起点，素材盘不在时跳过）+ `TestTailBeatInteraction`（尾段与节拍交互的端到端行为，含"中段借补 + 垫片单独成段"）。
 
 ## 封面选取（手动触发）
@@ -267,7 +281,7 @@ python tools/classify_dir.py data/test -o output/roi_results --save-roi
 
 ## Development
 
-- **Tests**: `pytest tests/ -q -p no:cacheprovider` (258 tests: 16 CLI mode + 38 auto-cut (cut-button/filter-graph/recipe/manifest/suffix-resolution/OCR 锚点透传) + 80 main-pipeline layout/recipe-cache/stats-parser/map-correction/tail-overlap-dedup/归一化起点/尾段与节拍交互/导弹图标重叠合并/落地 OCR 消失判定 + 42 节拍量化 + 11 节拍真实数据 + 7 cover-candidate + 53 cover-review + 11 标题工具（纯函数，不调接口）; the cache plugin is blocked by the file sandbox).
+- **Tests**: `pytest tests/ -q -p no:cacheprovider` (293 tests: 17 CLI mode（含采样率默认 60fps）+ 17 ROI 管道（整帧/窄带判定等价、几何、filter 构造）+ 5 判定批处理（分类器批量等价、OCR 并发等价、帧序不变）+ 11 分段并行导出（分发顺序、并行路数、命令构造、失败传播、真跑拼接）+ 38 auto-cut (cut-button/filter-graph/recipe/manifest/suffix-resolution/OCR 锚点透传) + 81 main-pipeline layout/recipe-cache/stats-parser/map-correction/tail-overlap-dedup/归一化起点/尾段与节拍交互/导弹图标重叠合并/落地 OCR 消失判定 + 42 节拍量化 + 11 节拍真实数据 + 7 cover-candidate + 53 cover-review + 11 标题工具（纯函数，不调接口）; the cache plugin is blocked by the file sandbox).
 - **Dependencies**: managed via `uv pip install`. `requirements.txt` lists 6 packages (opencv-python, numpy, torch, rapidocr, onnxruntime, pytest).
 - GPU (CUDA) is optional; PyTorch falls back to CPU.
 - Template files live in `template/` and are required for detection. `template/icon_classifier.pt` is optional but required for the default classifier-only mode.

@@ -36,8 +36,30 @@ def detect_roi_rect(frame_shape: tuple[int, ...]) -> tuple[int, int, int, int]:
 
 
 def crop_detect_roi(frame: np.ndarray) -> tuple[np.ndarray, tuple[int, int]]:
-    x0, y0, x1, y1 = detect_roi_rect(frame.shape)
-    return frame[y0:y1, x0:x1].copy(), (x0, y0)
+    x, y, w, h = even_rect(detect_roi_rect(frame.shape), frame.shape)
+    return frame[y : y + h, x : x + w].copy(), (x, y)
+
+
+def even_rect(
+    rect: tuple[int, int, int, int],
+    frame_shape: tuple[int, ...],
+) -> tuple[int, int, int, int]:
+    """把 (x0,y0,x1,y1) 对齐成偶数的 (x,y,w,h)，并夹在画面内。
+
+    yuv420p 输入上 ffmpeg 的 crop 会自己把奇数偏移/尺寸挪到偶数，画面会静默平移
+    1px；先在 Python 里对齐，管道切出来的 ROI 才是判定用的那一块。
+    """
+    frame_h, frame_w = frame_shape[:2]
+    x0, y0, x1, y1 = (int(v) for v in rect)
+    x0 = max(0, min(x0, frame_w - 2))
+    y0 = max(0, min(y0, frame_h - 2))
+    x0 -= x0 % 2
+    y0 -= y0 % 2
+    w = x1 - x0
+    h = y1 - y0
+    w = min(w + (w % 2), (frame_w - x0) & ~1)
+    h = min(h + (h % 2), (frame_h - y0) & ~1)
+    return x0, y0, max(2, w), max(2, h)
 
 
 def binarize_roi(roi_bgr: np.ndarray, *, thresh: int = BIN_THRESH) -> np.ndarray:
@@ -167,20 +189,21 @@ def score_roi(
     }
 
 
-def detect_frame(
-    frame: np.ndarray,
+def detect_roi(
+    roi: np.ndarray,
     tpl_bin: np.ndarray,
     tpl_gray: np.ndarray,
     tpl_mask: np.ndarray,
     meta: dict,
     *,
+    offset: tuple[int, int] = (0, 0),
     match_thresh: float = DEFAULT_MATCH_THRESH,
     cls_prob: float | None = None,
     cls_thresh: float = DEFAULT_CLS_THRESH,
     require_classifier: bool = False,
     cls_only: bool = False,
 ) -> dict:
-    roi, offset = crop_detect_roi(frame)
+    """判定一块已经裁好的 ROI（管道直供时不再裁第二次）。"""
     if roi.size == 0:
         return {"present": False, "score": 0.0, "method": "none", "box": None}
 
@@ -227,10 +250,39 @@ def detect_frame(
     }
 
 
+def detect_frame(
+    frame: np.ndarray,
+    tpl_bin: np.ndarray,
+    tpl_gray: np.ndarray,
+    tpl_mask: np.ndarray,
+    meta: dict,
+    *,
+    match_thresh: float = DEFAULT_MATCH_THRESH,
+    cls_prob: float | None = None,
+    cls_thresh: float = DEFAULT_CLS_THRESH,
+    require_classifier: bool = False,
+    cls_only: bool = False,
+) -> dict:
+    roi, offset = crop_detect_roi(frame)
+    return detect_roi(
+        roi,
+        tpl_bin,
+        tpl_gray,
+        tpl_mask,
+        meta,
+        offset=offset,
+        match_thresh=match_thresh,
+        cls_prob=cls_prob,
+        cls_thresh=cls_thresh,
+        require_classifier=require_classifier,
+        cls_only=cls_only,
+    )
+
+
 def draw_detection(frame: np.ndarray, det: dict) -> np.ndarray:
     out = frame.copy()
-    x0, y0, x1, y1 = detect_roi_rect(frame.shape)
-    cv2.rectangle(out, (x0, y0), (x1, y1), (255, 200, 0), 1)
+    x, y, w, h = even_rect(detect_roi_rect(frame.shape), frame.shape)
+    cv2.rectangle(out, (x, y), (x + w, y + h), (255, 200, 0), 1)
     if det.get("box"):
         b = det["box"]
         cv2.rectangle(out, (int(b["x1"]), int(b["y1"])), (int(b["x2"]), int(b["y2"])), (0, 0, 255), 2)

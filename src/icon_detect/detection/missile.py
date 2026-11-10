@@ -44,12 +44,19 @@ def warmup_missile_ocr() -> None:
     _get_ocr()(dummy)
 
 
+def missile_roi_rect(frame_shape: tuple[int, ...]) -> tuple[int, int, int, int]:
+    """导弹绿字 ROI 的 (x0, y0, x1, y1) 像素矩形。"""
+    h, w = frame_shape[:2]
+    return (
+        int(w * MISSILE_ROI_X1),
+        int(h * MISSILE_ROI_Y1),
+        int(w * MISSILE_ROI_X2),
+        int(h * MISSILE_ROI_Y2),
+    )
+
+
 def _crop_roi(frame: np.ndarray):
-    h, w = frame.shape[:2]
-    x1 = int(w * MISSILE_ROI_X1)
-    x2 = int(w * MISSILE_ROI_X2)
-    y1 = int(h * MISSILE_ROI_Y1)
-    y2 = int(h * MISSILE_ROI_Y2)
+    x1, y1, x2, y2 = missile_roi_rect(frame.shape)
     return frame[y1:y2, x1:x2]
 
 
@@ -63,8 +70,8 @@ def _binarize_green(roi: np.ndarray):
     return binary, mask.sum()
 
 
-def detect_missile_text(frame: np.ndarray) -> bool:
-    roi = _crop_roi(frame)
+def detect_missile_roi(roi: np.ndarray) -> bool:
+    """判定一块已经裁好的导弹绿字 ROI。"""
     binary, white_count = _binarize_green(roi)
     if white_count < MIN_WHITE_PIXELS:
         return False
@@ -76,3 +83,7 @@ def detect_missile_text(frame: np.ndarray) -> bool:
         if MISSILE_KEYWORD in text:
             return True
     return False
+
+
+def detect_missile_text(frame: np.ndarray) -> bool:
+    return detect_missile_roi(_crop_roi(frame))

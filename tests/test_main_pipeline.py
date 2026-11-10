@@ -737,6 +737,18 @@ class TestParseStatsRows:
         items = [_item("恢复", 0.06, 0.00), _item("点", 0.30, 0.00)]
         assert parse_stats_rows(items) == [("恢复", "点")]
 
+    def test_icon_digit_glued_to_value_dropped(self) -> None:
+        from icon_detect.autocut.summary import parse_stats_rows
+
+        # 骷髅图标被读成"3"，与值并成同一格（1116 实测："3 87" -> 87）
+        items = [
+            _item("积分", 0.06, 0.00),
+            _item("淘汰", 0.30, 0.00),
+            _item("47,368", 0.06, 0.06),
+            _item("3 87", 0.30, 0.06),
+        ]
+        assert parse_stats_rows(items) == [("积分", "47,368"), ("淘汰", "87")]
+
 
 class TestCorrectMapName:
     def test_misread_map_corrected(self) -> None:

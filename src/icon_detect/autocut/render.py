@@ -185,7 +185,9 @@ def build_autocut_command(
     )
     cmd += ["-filter_complex", graph, *maps]
     if gpu:
-        cmd += ["-c:v", "h264_nvenc", "-preset", "p7", "-cq", "18"]
+        # 档位 p5：p7 在同样 cq 下画质无差别（PSNR/SSIM 实测在噪声内）但慢 1.7 倍，
+        # 见 montage/exporter.py 的说明。
+        cmd += ["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "18"]
     else:
         cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
     cmd += ["-c:a", "aac", "-b:a", "192k"]

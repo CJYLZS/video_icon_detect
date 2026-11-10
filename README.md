@@ -145,21 +145,21 @@ frames/
 
 ### 5. 击杀集锦剪辑
 
-在指定时间窗内按 `--fps` 采样检测击倒图标（省略 `--start-sec`/`--end-sec` 则处理整片），自动合并击杀区间并导出集锦：
+在指定时间窗内按 `--fps` 采样检测击倒图标（默认 60fps）（省略 `--start-sec`/`--end-sec` 则处理整片），自动合并击杀区间并导出集锦：
 
 ```powershell
 # 默认仅分类器模式
-.venv\Scripts\python.exe main.py clip --video test.mp4 --fps 10 -o output/clips/highlight.mp4
+.venv\Scripts\python.exe main.py clip --video test.mp4 -o output/clips/highlight.mp4
 
 # 限定时间范围 + 元数据导出
-.venv\Scripts\python.exe main.py clip --video test.mp4 --start-sec 70 --end-sec 80 --fps 10 `
+.venv\Scripts\python.exe main.py clip --video test.mp4 --start-sec 70 --end-sec 80 `
   --meta-json output/clips/ranges.json
 
 # 模板+分类器模式
-.venv\Scripts\python.exe main.py clip --video test.mp4 --fps 10 --use-classifier -o output/clips/highlight.mp4
+.venv\Scripts\python.exe main.py clip --video test.mp4 --use-classifier -o output/clips/highlight.mp4
 
 # 启用巡航导弹检测
-.venv\Scripts\python.exe main.py clip --video test.mp4 --fps 10 --missile -o output/clips/highlight.mp4
+.venv\Scripts\python.exe main.py clip --video test.mp4 --missile -o output/clips/highlight.mp4
 ```
 
 规则：每段击杀取 `开始-pad_before ~ 结束+pad_after`；相邻击杀间隔 < `--merge-gap` 则合并；集锦末尾追加原视频最后 20 秒。
@@ -167,7 +167,7 @@ frames/
 #### 批量剪辑
 
 ```powershell
-.venv\Scripts\python.exe main.py clip-batch --input-dir input_videos --output-dir output/clips --fps 10
+.venv\Scripts\python.exe main.py clip-batch --input-dir input_videos --output-dir output/clips
 ```
 
 输出文件名与输入视频同名。 默认完成后会对输出目录中的同名主成片扫描 JEV 候选封面，保存到各目录的 `cover_candidates/`。JEV 未启动时提示并跳过；可用 `--no-cover-candidates` 关闭。标题生成、网页 ChatGPT 封面美化和视频上传仍由人工单独触发；候选封面选定后命名为同级目录的 `封面.jpg`，发布工具会优先读取它。

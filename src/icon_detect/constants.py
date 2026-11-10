@@ -39,6 +39,10 @@ BIN_THRESH = 205
 # ---- 检测阈值 ----
 DEFAULT_MATCH_THRESH = 0.75
 DEFAULT_CLS_THRESH = 0.8
+# 主流程默认采样率：解码成本按解码帧算、与采样率无关，采样只增加逐帧计算。
+# 60fps 覆盖源视频的每一帧（源为 60fps），击倒图标起点误差 ≤16.7ms，500s 素材
+# 整片判定约 95s（30fps 约 81s、10fps 约 77s）。
+DEFAULT_SAMPLE_FPS = 60.0
 
 # ---- 剪辑 ----
 TAIL_APPEND_SEC = 20.0

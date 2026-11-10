@@ -259,7 +259,7 @@ class TestGpuCommand:
         cmd = build_autocut_command(gpu=True, **self._base_kwargs(tmp_json_dir / "in.mp4", tmp_json_dir / "o.mp4"))
         joined = " ".join(cmd)
         assert "-hwaccel cuda -i" in joined
-        assert "h264_nvenc -preset p7 -cq 18" in joined
+        assert "h264_nvenc -preset p5 -cq 18" in joined
         assert "libx264" not in joined
 
     def test_cpu_uses_libx264(self, tmp_json_dir: Path):

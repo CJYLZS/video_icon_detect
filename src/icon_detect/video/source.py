@@ -1,9 +1,11 @@
-"""从视频或抽帧目录按帧号读取 BGR 图像。"""
+"""从视频或抽帧目录按帧号读取判定所需的像素。"""
 
 from __future__ import annotations
 
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 import cv2
 import numpy as np
@@ -172,24 +174,86 @@ class FrameSource:
         return float(self._cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0)
 
 
-class FFmpegSource:
-    def __init__(self, video_path: Path, pts_index = None) -> None:
+def probe_frame_size(video_path: Path) -> tuple[int, int]:
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"无法打开视频: {video_path}")
+    try:
+        return int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    finally:
+        cap.release()
+
+
+@dataclass(frozen=True)
+class StackedRegions:
+    """把若干 ROI 按行竖直拼成一条窄带输出：宽度取最大者，其余补 pad。
+
+    这样单次解码只需要搬判定真正用到的那几块像素，不必把整帧过管道。
+    """
+
+    rects: tuple[tuple[int, int, int, int], ...]
+
+    @property
+    def strip_w(self) -> int:
+        return max(r[2] for r in self.rects)
+
+    @property
+    def strip_h(self) -> int:
+        return sum(r[3] for r in self.rects)
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        return self.strip_h, self.strip_w, 3
+
+    def offsets(self) -> tuple[tuple[int, int], ...]:
+        return tuple((r[0], r[1]) for r in self.rects)
+
+    def filter_expr(self) -> str:
+        max_w = self.strip_w
+        parts: list[str] = []
+        for i, (x, y, w, h) in enumerate(self.rects):
+            pad = f",pad={max_w}:{h}:0:0" if w != max_w else ""
+            parts.append(f"[0:v]crop={w}:{h}:{x}:{y}{pad}[r{i}]")
+        labels = "".join(f"[r{i}]" for i in range(len(self.rects)))
+        if len(self.rects) > 1:
+            parts.append(f"{labels}vstack=inputs={len(self.rects)}[out]")
+        else:
+            parts.append(f"{labels}null[out]")
+        return ";".join(parts)
+
+    def split(self, strip: np.ndarray) -> list[np.ndarray]:
+        out: list[np.ndarray] = []
+        y = 0
+        for _x, _y, w, h in self.rects:
+            out.append(np.ascontiguousarray(strip[y : y + h, :w]))
+            y += h
+        return out
+
+
+class _FfmpegPipe:
+    """ffmpeg 管道取帧：顺序读、按帧号跳过。子类决定管道里搬什么像素。"""
+
+    def __init__(self, video_path: Path, pts_index=None) -> None:
         self._video_path = video_path
         self._pts_index = pts_index
         self._proc: subprocess.Popen | None = None
-        self._w = 0
-        self._h = 0
+        self._out_w = 0
+        self._out_h = 0
         self._frame_bytes = 0
         self._next_idx = 0
 
-    def __enter__(self) -> FFmpegSource:
-        cap = cv2.VideoCapture(str(self._video_path))
-        if not cap.isOpened():
-            raise RuntimeError(f"无法打开视频: {self._video_path}")
-        self._w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        self._h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        cap.release()
-        self._frame_bytes = self._w * self._h * 3
+    # --- 子类钩子 ---------------------------------------------------
+    def _configure(self, source_shape: tuple[int, int, int]) -> None:
+        self._out_h, self._out_w = source_shape[:2]
+
+    def _output_args(self) -> list[str]:
+        return []
+
+    # --- 公共实现 ---------------------------------------------------
+    def __enter__(self):
+        w, h = probe_frame_size(self._video_path)
+        self._configure((h, w, 3))
+        self._frame_bytes = self._out_w * self._out_h * 3
         return self
 
     def __exit__(self, *args: object) -> None:
@@ -227,7 +291,7 @@ class FFmpegSource:
         if len(raw) != self._frame_bytes:
             return None
         self._next_idx = idx + 1
-        return np.frombuffer(raw, np.uint8).reshape((self._h, self._w, 3))
+        return np.frombuffer(raw, np.uint8).reshape((self._out_h, self._out_w, 3))
 
     def position_msec(self) -> float:
         if self._pts_index and self._next_idx > 0:
@@ -239,16 +303,57 @@ class FFmpegSource:
         self.close()
         cmd = [
             str(FFMPEG),
-            "-ss", f"{start_sec:.6f}",
-            "-i", str(self._video_path),
-            "-vsync", "0",
-            "-pix_fmt", "bgr24",
-            "-f", "rawvideo",
+            "-ss",
+            f"{start_sec:.6f}",
+            "-i",
+            str(self._video_path),
+        ]
+        cmd += self._output_args()
+        cmd += [
+            "-vsync",
+            "0",
+            "-pix_fmt",
+            "bgr24",
+            "-f",
+            "rawvideo",
             "-an",
-            "-nostats", "-loglevel", "error",
+            "-nostats",
+            "-loglevel",
+            "error",
             "pipe:",
         ]
         self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+
+class FFmpegSource(_FfmpegPipe):
+    """整帧管道：需要画框、导出命中帧时才用。"""
+
+
+class RoiPipeSource(_FfmpegPipe):
+    """只搬 ROI 的管道：判定阶段用，管道里没有整帧。"""
+
+    def __init__(
+        self,
+        video_path: Path,
+        regions_for_shape: Callable[[tuple[int, int, int]], StackedRegions],
+        pts_index=None,
+    ) -> None:
+        super().__init__(video_path, pts_index)
+        self._regions_for_shape = regions_for_shape
+        self.regions: StackedRegions | None = None
+
+    def _configure(self, source_shape: tuple[int, int, int]) -> None:
+        self.regions = self._regions_for_shape(source_shape)
+        self._out_w = self.regions.strip_w
+        self._out_h = self.regions.strip_h
+
+    def _output_args(self) -> list[str]:
+        assert self.regions is not None
+        return ["-filter_complex", self.regions.filter_expr(), "-map", "[out]"]
+
+    def split(self, strip: np.ndarray) -> list[np.ndarray]:
+        assert self.regions is not None
+        return self.regions.split(strip)
 
 
 def load_frame(video_path: Path | None, image_dir: Path | None, idx: int) -> np.ndarray | None:

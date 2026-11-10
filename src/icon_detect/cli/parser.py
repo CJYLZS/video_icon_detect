@@ -11,6 +11,7 @@ from icon_detect.constants import (
     DEFAULT_CLS_THRESH,
     DEFAULT_FIXED_DURATION_FRAMES,
     DEFAULT_MATCH_THRESH,
+    DEFAULT_SAMPLE_FPS,
     FIXED_DURATION_ACCEPT_MAX,
     FIXED_DURATION_ACCEPT_MIN,
     OUTPUT_DIR,
@@ -27,7 +28,12 @@ def _add_time_range_group(parser: argparse.ArgumentParser) -> None:
     r.add_argument("--step", type=int, default=1, help="每隔多少帧取 1 张（与 --fps 二选一，--fps 优先）")
 
 
-def _add_fps_arg(parser: argparse.ArgumentParser, *, required: bool) -> None:
+def _add_fps_arg(
+    parser: argparse.ArgumentParser,
+    *,
+    required: bool,
+    default: float | None = None,
+) -> None:
     kwargs: dict = {
         "type": float,
         "metavar": "HZ",
@@ -36,7 +42,9 @@ def _add_fps_arg(parser: argparse.ArgumentParser, *, required: bool) -> None:
     if required:
         kwargs["required"] = True
     else:
-        kwargs["default"] = None
+        kwargs["default"] = default
+        if default is not None:
+            kwargs["help"] += f"（默认 {default:g}）"
     parser.add_argument("--fps", **kwargs)
 
 
@@ -62,7 +70,7 @@ def _add_detect_args(parser: argparse.ArgumentParser) -> None:
 
 def _add_clip_common_args(parser: argparse.ArgumentParser) -> None:
     _add_time_range_group(parser)
-    _add_fps_arg(parser, required=True)
+    _add_fps_arg(parser, required=False, default=DEFAULT_SAMPLE_FPS)
     _add_detect_args(parser)
     parser.add_argument(
         "--force",

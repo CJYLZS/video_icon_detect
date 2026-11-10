@@ -90,6 +90,22 @@ class TestPrintDetectMode:
 
 
 class TestArgparse:
+    def test_clip_default_sample_fps_is_60(self):
+        from icon_detect.cli.parser import build_parser
+        from icon_detect.constants import DEFAULT_SAMPLE_FPS
+
+        parser = build_parser()
+        assert DEFAULT_SAMPLE_FPS == 60.0
+        assert parser.parse_args(["clip", "--video", "dummy.mp4"]).fps == 60.0
+        assert (
+            parser.parse_args(
+                ["clip-batch", "--input-dir", "in", "--output-dir", "out"]
+            ).fps
+            == 60.0
+        )
+        # 显式传值仍然优先
+        assert parser.parse_args(["clip", "--video", "dummy.mp4", "--fps", "10"]).fps == 10.0
+
     def test_clip_defaults(self):
         from icon_detect.cli.parser import build_parser
         from icon_detect.cli.handlers import _resolve_cls_only

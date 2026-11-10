@@ -64,6 +64,20 @@ def _clean_label(t: str) -> str:
     return t.strip(_ICON_JUNK)
 
 
+def _normalize_value(t: str) -> str:
+    """值单元格内混进图标读出的数字时，取数字最多的一段。
+
+    值在单元格里靠右对齐、图标在左，OCR 会把图标和值并成同一个框（实测 1116：
+    骷髅图标读作"3"，整格为"3 87"）。按空白切段后取数字数最多的一段，
+    同样多则取最右边的一段；单段文本原样返回（"20,916"不受影响）。
+    """
+    groups = [g for g in t.split() if g]
+    if len(groups) <= 1:
+        return t.strip()
+    _, best = max(enumerate(groups), key=lambda p: (sum(ch.isdigit() for ch in p[1]), p[0]))
+    return best
+
+
 @dataclass(frozen=True)
 class OcrItem:
     """统计块内单个 OCR 文本及其几何（像素，ROI 坐标系）。"""
@@ -155,14 +169,14 @@ def parse_stats_rows(items: list[OcrItem]) -> list[tuple[str, str]]:
         if labels and values:
             n = min(len(labels), len(values))
             for i in range(n):
-                pairs.append((_clean_label(labels[i].text), values[i].text))
+                pairs.append((_clean_label(labels[i].text), _normalize_value(values[i].text)))
             pending = []
         elif labels:
             pending = labels
         elif values and pending:
             n = min(len(pending), len(values))
             for i in range(n):
-                pairs.append((_clean_label(pending[i].text), values[i].text))
+                pairs.append((_clean_label(pending[i].text), _normalize_value(values[i].text)))
             pending = []
     return pairs
 

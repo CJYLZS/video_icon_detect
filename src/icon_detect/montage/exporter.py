@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 from ..constants import DEFAULT_FIXED_DURATION_FRAMES, FIXED_DURATION_ACCEPT_MAX, FIXED_DURATION_ACCEPT_MIN, FFMPEG
@@ -21,6 +22,21 @@ from .planner import (
     save_ranges_json,
 )
 
+# 分段并行导出的路数。显卡有 2 个 NVENC 编码引擎（驱动允许 8 个并发会话），
+# 4 路能把两个引擎和 CPU 侧的取帧拷贝都喂满：实测 41 段 / 277.6s 源，nvenc p5 下
+# 2 路 54.9s、4 路 44.5s、6 路 42.9s（更少路数来不及占满引擎，更多路数收益趋平）。
+EXPORT_WORKERS = 4
+
+
+def _worker_count(use_cuda: bool, n_clips: int) -> int:
+    """并行导出的进程数。libx264 每个进程已经吃满 CPU 线程，并行只会互相抢核，固定串行。"""
+    return max(1, min(EXPORT_WORKERS if use_cuda else 1, n_clips))
+
+
+def _export_order(clips: list[LabeledTimeRange]) -> list[int]:
+    """分发顺序：长的段先发，避免收尾只剩一段长活在单线程上跑。"""
+    return sorted(range(len(clips)), key=lambda i: -clips[i].duration_sec)
+
 
 def _extract_segment(
     video: Path, out: Path, seg: TimeRange, *, source_fps: float, use_cuda: bool = False
@@ -32,8 +48,10 @@ def _extract_segment(
         cmd += ["-hwaccel", "cuda"]
     cmd += ["-ss", f"{seg.start_sec:.3f}", "-i", str(video)]
     cmd += ["-t", f"{seg.duration_sec:.3f}"]
+    # nvenc 档位取 p5：p7 在本项目素材上慢 1.7 倍而画质无差别（同段 30.75s@cq18：
+    # p7 16.8s / PSNR 47.06 / SSIM 0.9920，p5 9.8s / 47.40 / 0.9925，p4 7.1s / 47.17 / 0.9920）。
     if use_cuda:
-        cmd += ["-c:v", "h264_nvenc", "-preset", "p7", "-cq", "18"]
+        cmd += ["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "18"]
     else:
         cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
     cmd += ["-r", str(round(source_fps)), "-fps_mode", "cfr"]
@@ -57,6 +75,66 @@ def _make_export_tmp(output_path: Path) -> Path:
     tmp_dir = base / f"kill_clips_{output_path.stem}_{uuid.uuid4().hex[:12]}"
     tmp_dir.mkdir()
     return tmp_dir
+
+
+def _export_parts(
+    video: Path,
+    clips: list[LabeledTimeRange],
+    tmp_dir: Path,
+    *,
+    source_fps: float,
+    use_cuda: bool,
+    workers: int,
+    segments_dir: Path | None,
+    show_progress: bool,
+) -> list[Path]:
+    """把每段切到临时目录，返回按 clips 顺序排好的片段路径。
+
+    分段之间没有依赖（源区间互不重叠），切一段就是一个独立 ffmpeg 进程，
+    所以直接线程池并发：subprocess 在等待子进程时不占 GIL，并发跑的是真进程。
+    """
+    import sys
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    from tqdm import tqdm
+
+    parts: list[Path | None] = [None] * len(clips)
+    pbar = (
+        tqdm(total=len(clips), desc="导出", unit="段", ncols=100, file=sys.stdout)
+        if show_progress
+        else None
+    )
+
+    def job(i: int) -> tuple[int, Path]:
+        part = tmp_dir / f"part_{i:03d}.mp4"
+        _extract_segment(video, part, clips[i], source_fps=source_fps, use_cuda=use_cuda)
+        if segments_dir is not None:
+            segments_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(part, segments_dir / f"segment_{i:03d}.mp4")
+        return i, part
+
+    pool = ThreadPoolExecutor(max_workers=max(1, workers))
+    try:
+        futures = [pool.submit(job, i) for i in _export_order(clips)]
+        try:
+            for fut in as_completed(futures):
+                i, part = fut.result()
+                parts[i] = part
+                if pbar:
+                    pbar.set_postfix_str(_fmt_range(clips[i]))
+                    pbar.update(1)
+        except BaseException:
+            # 有一段失败就不要再等剩下的：取消未开始的，已启动的 ffmpeg 自己会退出
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+    finally:
+        pool.shutdown(wait=True)
+        if pbar:
+            pbar.close()
+
+    if any(p is None for p in parts):
+        raise RuntimeError("导出未产出全部片段")
+    return [p for p in parts if p is not None]
 
 
 def export_highlight_video(
@@ -85,21 +163,16 @@ def export_highlight_video(
 
     tmp_dir = _make_export_tmp(output_path)
     try:
-        parts: list[Path] = []
-        pbar = tqdm(total=n, desc="导出", unit="段", ncols=100, file=sys.stdout) if show_progress else None
-        for i, seg in enumerate(clips):
-            part = tmp_dir / f"part_{i:03d}.mp4"
-            _extract_segment(video, part, seg, source_fps=source_fps, use_cuda=use_cuda)
-            parts.append(part)
-            if segments_dir is not None:
-                segments_dir.mkdir(parents=True, exist_ok=True)
-                seg_out = segments_dir / f"segment_{i:03d}.mp4"
-                shutil.copy2(part, seg_out)
-            if pbar:
-                pbar.set_postfix_str(_fmt_range(seg))
-                pbar.update(1)
-        if pbar:
-            pbar.close()
+        parts = _export_parts(
+            video,
+            clips,
+            tmp_dir,
+            source_fps=source_fps,
+            use_cuda=use_cuda,
+            workers=_worker_count(use_cuda, n),
+            segments_dir=segments_dir,
+            show_progress=show_progress,
+        )
 
         if show_progress:
             tqdm.write("  拼接中...")
@@ -160,6 +233,8 @@ def run_clip(
     if show_progress:
         mode_tag = "检测" if not enable_missile else "击倒 + 导弹检测"
         print_step(1, 3, f"建立时间索引并{mode_tag}（{len(config.indices)} 帧）...")
+
+    config = replace(config, roi_only=True, with_missile_roi=enable_missile)
 
     index = load_or_build_index(config.video)
 
