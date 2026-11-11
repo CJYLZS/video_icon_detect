@@ -76,6 +76,18 @@ node scripts/pipeline.mjs --root "F:\video_edit\final_backup\2026.10" --dirs 101
 
 流水线会查询 B 站已有稿件，默认跳过已占用的发布日期；查询失败时会停止投稿阶段，避免重复投稿。
 
+## 排错：生图报「等了 60s 也没有 input[type=file]」
+
+导航后 ChatGPT 的 composer 是分步挂载的：输入框已经可编辑时附件入口 `input[type=file]` 可能还没进 DOM。
+`attachImage` 按 300ms 轮询该入口（`--input-timeout` 秒，默认 60；纯等 20s 没出现会先重载一次页面），
+**不要改回一次性 `count()`**——那样每次冷启动都会在渲染完成前判定失败。
+
+轮询满预算仍没有，说明页面真的坏了（人机验证页、登录失效、ChatGPT 改版），打开该 profile 的浏览器窗口确认；
+`--debug` 会把截图与 DOM 快照写到 `cg_debug/`。
+
+单个目录失败只记为该目录失败、批处理继续跑后面的目录，全部跑完退出码 2；重跑同一条命令即可续跑，
+已生成封面的目录加 `--skip-existing` 跳过。
+
 ## 排错：注入视频后投稿表单一直不渲染
 
 `DOM.setFileInputFiles` 注入后会立刻派发 `change`，但 B 站页面那侧的上传 SDK 若还没 init，

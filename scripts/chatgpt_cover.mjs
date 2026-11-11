@@ -40,6 +40,7 @@
  *   --no-fit / --fit 16:9 / --fit-mode pad
  *   --timeout 15            等待生图分钟数（免费版出图慢，默认给足）
  *   --login-timeout 15      等待登录分钟数；0 = 未登录就直接退出不等待
+ *   --input-timeout 60      等附件入口 input[type=file] 出现的秒数（纯等 20s 没出现会重载一次页面再继续）
  *   --keep-page             不重载标签页，直接用当前页面（调试用）
  *   --headless（调试用不上，CDP 模式下仅作记录）
  *   --debug / --keep / --force / --cleanup
@@ -163,10 +164,11 @@ function parseArgs(argv) {
     force: false, list: false, asCover: false, cleanup: false, closeOnly: false,
     keepPage: false, harvest: false, port: null, url: SITE, retries: 1, retryDelay: 20,
     root: null, dirs: null, all: false, skipExisting: false, plan: false, uploadTimeoutMs: 180000,
+    inputTimeoutMs: 60000,
   };
   const takesValue = new Set(['--profile', '--profiles', '--prompt', '--prompt-file', '--out',
     '--timeout', '--login-timeout', '--fit-mode', '--fit', '--url', '--port', '--retries', '--retry-delay',
-    '--root', '--dirs', '--dir', '--upload-timeout']);
+    '--root', '--dirs', '--dir', '--upload-timeout', '--input-timeout']);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (takesValue.has(a)) {
@@ -184,6 +186,7 @@ function parseArgs(argv) {
       else if (a === '--port') o.port = Number(v);
       else if (a === '--retries') o.retries = Number(v);
       else if (a === '--upload-timeout') o.uploadTimeoutMs = Number(v) * 1000;
+      else if (a === '--input-timeout') o.inputTimeoutMs = Number(v) * 1000;
       else if (a === '--retry-delay') o.retryDelay = Number(v);
       else if (a === '--fit') o.fitRatio = v.includes(':') ? (() => { const [w, h] = v.split(':').map(Number); return w / h; })() : Number(v);
       else if (a === '--url') o.url = v;
@@ -565,16 +568,52 @@ async function waitUploadDone(page, timeoutMs) {
   return false;
 }
 
+/**
+ * 等附件入口 input[type=file] 出现。
+ * 导航后 composer 是分步挂载的：editor 已经可编辑时 input 可能还没进 DOM，count() 一次就会是 0，
+ * 所以这里按 300ms 轮询；纯等 20s 仍没有就重载一次页面（偶发整页挂残）再继续等到总预算用完。
+ * 返回 locator；超时返回 null。
+ */
+async function waitFileInputs(page, label, opts) {
+  const budget = Math.max(10000, opts.inputTimeoutMs ?? 60000);
+  const deadline = Date.now() + budget;
+  const reloadAt = Date.now() + 20000;
+  let reloaded = false;
+  while (Date.now() < deadline) {
+    if (page.isClosed()) return null;
+    const inputs = page.locator('input[type="file"]');
+    if (await inputs.count().catch(() => 0)) return inputs;
+    if (!reloaded && Date.now() >= reloadAt) {
+      reloaded = true;
+      log(label, `附件入口 20s 未出现，重载页面后继续等（总预算 ${Math.round(budget / 1000)}s）`);
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => {});
+      await sleep(2000);
+      continue;
+    }
+    await sleep(300);
+  }
+  return null;
+}
+
 async function attachImage(page, file, label, opts) {
-  const inputs = page.locator('input[type="file"]');
+  const inputs = await waitFileInputs(page, label, opts);
+  if (!inputs) {
+    await dumpDebug(page, 'no_file_input', opts);
+    log(label, `等了 ${Math.round((opts.inputTimeoutMs ?? 60000) / 1000)}s 也没有 input[type=file]（含一次重载）`);
+    return 'no-input';
+  }
   const n = await inputs.count();
-  if (!n) { await dumpDebug(page, 'no_file_input', opts); die('页面上找不到 input[type=file]，ChatGPT 结构可能变了'); }
   const order = [];
   for (let i = 0; i < n; i++) {
     const acc = (await inputs.nth(i).getAttribute('accept')) ?? '';
     if (acc.includes('image')) order.push(i);
   }
   log(label, `候选上传入口：input#${order.join(', #')}`);
+  if (!order.length) {
+    // 入口都在、但 accept 变了（ChatGPT 改版）：不能"零尝试"就判失败，退回按顺序全试
+    log(label, `没有 accept 含 image 的入口（共 ${n} 个），退回逐个尝试`);
+    for (let i = 0; i < n; i++) order.push(i);
+  }
   for (const i of order) {
     log(label, `尝试上传（input#${i}）…`);
     try { await inputs.nth(i).setInputFiles(file, { timeout: 30000 }); }
@@ -606,7 +645,7 @@ async function attachImage(page, file, label, opts) {
 
 async function typePrompt(page, text, label, opts) {
   const ed = await firstVisible(page, SEL.editor, 20000);
-  if (!ed) { await dumpDebug(page, 'no_editor', opts); die('找不到输入框'); }
+  if (!ed) { await dumpDebug(page, 'no_editor', opts); log(label, '20s 内没等到输入框'); return 'no-editor'; }
   await ed.click();
   await ed.fill('').catch(() => {});
   const lines = String(text).split('\n');
@@ -616,8 +655,9 @@ async function typePrompt(page, text, label, opts) {
   }
   await sleep(500);
   const got = await ed.evaluate((el) => (el.innerText || el.value || '').trim());
-  if (!got) { await dumpDebug(page, 'prompt_empty', opts); die('提示词没写进输入框'); }
+  if (!got) { await dumpDebug(page, 'prompt_empty', opts); log(label, '提示词没写进输入框'); return 'prompt-empty'; }
   log(label, `提示词已填入：${got.slice(0, 36)}${got.length > 36 ? '…' : ''}`);
+  return true;
 }
 
 async function sendMessage(page, label) {
@@ -836,7 +876,8 @@ function resolveInput(input) {
 
 // ───────────────────────── 单账号一轮 ─────────────────────────
 // 这些失败多半是偶发的，值得在同一账号上重试；额度/未登录/套餐问题重试也没用
-const RETRYABLE = new Set(['generror', 'noimage', 'refusal', 'timeout', 'download-failed', 'upload-failed', 'upload-timeout', 'error']);
+const RETRYABLE = new Set(['generror', 'noimage', 'refusal', 'timeout', 'download-failed', 'upload-failed',
+  'upload-timeout', 'error', 'no-input', 'no-editor', 'prompt-empty']);
 
 async function runProfile(prof, opts) {
   const attempts = Math.max(1, (opts.retries ?? 0) + 1);
@@ -866,8 +907,10 @@ async function attemptOnce(prof, opts) {
 
     if (!opts.harvest) {
       const up = await attachImage(page, opts.image, label, opts);
+      if (up === 'no-input') return { status: 'no-input' };
       if (up !== true) return { status: up === 'upload-timeout' ? 'upload-timeout' : 'upload-failed' };
-      await typePrompt(page, opts.prompt, label, opts);
+      const typed = await typePrompt(page, opts.prompt, label, opts);
+      if (typed !== true) return { status: typed === 'no-editor' ? 'no-editor' : 'prompt-empty' };
       await dumpDebug(page, `${label}_ready`, opts);
 
       if (opts.dry) {
@@ -1085,6 +1128,7 @@ for (const [ti, t] of targets.entries()) {
   if (!live.length) { summary.push({ ...t, status: 'no-account' }); continue; }
 
   let done = false;
+  let lastFail = null;
   for (const p of live) {
     const r = await runProfile(p, opts);
     if (r.session) session = r.session;
@@ -1106,9 +1150,10 @@ for (const [ti, t] of targets.entries()) {
       live = live.filter((x) => x.name !== p.name);
       continue;
     }
+    lastFail = { who: p.name, status: r.status, text: r.text };
     log(p.name, `本轮未成功（${r.status}${r.text ? '：' + r.text.replace(/\s+/g, ' ').slice(0, 120) : ''}），切换下一个账号`);
   }
-  if (!done) summary.push({ ...t, status: 'failed' });
+  if (!done) summary.push({ ...t, status: 'failed', why: lastFail });
   if (!live.length) console.log('  （所有账号额度已耗尽，剩余目录将全部跳过）');
 }
 
@@ -1124,7 +1169,8 @@ for (const s of okList) {
 }
 for (const s of otherList) {
   const why = { 'no-account': '所有账号额度耗尽', failed: '失败' }[s.status] ?? s.status;
-  console.log(`  ✗ ${s.name}  ${why}`);
+  const detail = s.why ? `（${s.why.who} ${s.why.status}${s.why.text ? '：' + String(s.why.text).replace(/\s+/g, ' ').slice(0, 100) : ''}）` : '';
+  console.log(`  ✗ ${s.name}  ${why}${detail}`);
 }
 console.log(`\n成功 ${okList.length} / 共 ${summary.length}`);
 if (otherList.length) {

@@ -12,10 +12,18 @@
     # 需要时再加一步模型初筛（默认不做）
     python scripts/titles/gen_titles.py --review
 
+    # 本轮禁用已用尽的词/句式，两个空格分隔，填进每型末尾那一行
+    python scripts/titles/gen_titles.py --ban "BGM  举报  包围  割草游戏"
+
 说明：
     - 提示词在 `scripts/titles/prompt_all.md`，按 `# 类型名` 分段，段内正文原样发出，
-      只追加一条输出格式（一行一条、不要编号/解释/引号）；拼接口径照
+      只追加一行输出格式（一行一条、不要编号/解释/引号）；拼接口径照
       `D:\\code\\title_skill\\gen_titles.py` 的 `build_user_prompt`。
+      每个类型末尾有一行 `不允许使用的关键词和句式：{{BAN}}`，由 `--ban` 填入；不给 `--ban`
+      就整行不发。每型几条只由正文的「设计 5 个」决定，工具不再补条数行，也没有命令行开关。
+    - 五个类型在**同一个会话里串行**发出：上一轮的回答留在 history 里，第 2 条起自动改成
+      「再帮我设计 5 个…」并加一句「不要和之前设计的标题重复。」，避免五批各自看不见彼此、
+      把同一个钩子写五遍。
     - 出句固定 `gemini-4-argon`。默认不做模型审查：候选原样交用户在会话里挑。
       `--review` 才会调 `deepseek-v4.1-flash` 按四条标准判 pass / borderline / fail，
       `keep` / `maybe` / `drop` 由四条机械算出，不打分、不排名。
@@ -44,7 +52,9 @@ DEFAULT_BASE_URL = "https://amr-link.open-design.ai/v1"
 DEFAULT_GEN_MODEL = "gemini-4-argon"
 DEFAULT_REVIEW_MODEL = "deepseek-v4.1-flash"
 DEFAULT_PROMPTS = ROOT / "scripts" / "titles" / "prompt_all.md"
-DEFAULT_COUNT = 5
+BAN_PLACEHOLDER = "{{BAN}}"
+BAN_LINE_PREFIX = "不允许使用的关键词和句式"
+FOLLOWUP_NOTE = "不要和之前设计的标题重复。"
 
 PREFIX_RE = re.compile(r"^\s*(?:[-*•·—]+\s*|\d{1,2}\s*[.、)）]\s*|[（(]\d{1,2}[)）]\s*|#+\s*|标题\s*\d+\s*[：:]\s*)")
 META_HEADS = ("以下", "说明", "注意", "希望", "共计", "共 ", "合计", "以上", "备注")
@@ -107,12 +117,40 @@ def parse_versions(text: str) -> list[tuple[str, str]]:
     return out
 
 
-def build_user_prompt(prompt: str, count: int | None = None) -> str:
-    """提示词原样 + 输出格式后缀，不注入任何别的材料。"""
+def apply_bans(prompt: str, banned: str) -> str:
+    """把正文里的 {{BAN}} 换成禁用词串；没给禁用词就把那一行整行去掉。"""
+    banned = (banned or "").strip()
+    kept: list[str] = []
+    for line in (prompt or "").splitlines():
+        if BAN_PLACEHOLDER in line:
+            if not banned:
+                continue
+            line = line.replace(BAN_PLACEHOLDER, banned)
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
+def build_user_prompt(prompt: str, followup: bool = False) -> str:
+    """提示词原样 + 一行输出格式，别的一个字不加。
+
+    `followup=True` 用于同一会话里的第 2 次及以后的请求：开头改成「再帮我设计」，
+    并在禁用词行之前插一句「不要和之前设计的标题重复」。
+    """
+    body = (prompt or "").rstrip()
+    if followup:
+        body = body.replace("帮我设计", "再帮我设计", 1)
+        lines: list[str] = []
+        inserted = False
+        for line in body.splitlines():
+            if not inserted and line.startswith(BAN_LINE_PREFIX):
+                lines.append(FOLLOWUP_NOTE)
+                inserted = True
+            lines.append(line)
+        if not inserted:
+            lines.append(FOLLOWUP_NOTE)
+        body = "\n".join(lines)
     tail = ["", "输出格式：一行一条，只给标题；不要编号、不要解释、不要引号。"]
-    if count:
-        tail.insert(0, f"共 {count} 条。")
-    return (prompt or "").rstrip() + "\n" + "\n".join(tail)
+    return body + "\n" + "\n".join(tail)
 
 
 # ---------------------------------------------------------------- 文本处理
@@ -170,9 +208,21 @@ def load_api_key(explicit: str) -> str:
     )
 
 
+def format_usage(usage: dict) -> str:
+    """把 usage 压成一行：prompt 总量、其中命中缓存的部分、completion。"""
+    if not usage:
+        return ""
+    prompt = usage.get("prompt_tokens", 0)
+    details = usage.get("prompt_tokens_details") or {}
+    cached = details.get("cached_tokens") or details.get("cached_read_tokens") or 0
+    completion = usage.get("completion_tokens", 0)
+    return f"prompt {prompt}（缓存 {cached}）／completion {completion}"
+
+
 def chat_completion(api_key: str, base_url: str, model: str, messages: list[dict],
                     temperature: float, max_tokens: int, timeout: float,
-                    proxy: str = "", json_mode: bool = False) -> str:
+                    proxy: str = "", json_mode: bool = False,
+                    usage_sink: dict | None = None) -> str:
     """单次 chat/completions；5xx 与超时重试 4 次，4xx 直接抛。"""
     url = base_url.rstrip("/") + "/chat/completions"
     handlers = [urllib.request.ProxyHandler({"http": proxy, "https": proxy})] if proxy else []
@@ -201,6 +251,8 @@ def chat_completion(api_key: str, base_url: str, model: str, messages: list[dict
                 content = "".join(part.get("text", "") for part in content
                                   if isinstance(part, dict))
             content = (content or "").strip()
+            if usage_sink is not None:
+                usage_sink.update(payload.get("usage") or {})
             if not content:
                 raise RuntimeError(
                     "模型返回空内容：" + json.dumps(payload, ensure_ascii=False)[:300]
@@ -357,9 +409,13 @@ def review_titles(api_key: str, base_url: str, model: str, titles: list[str],
 
 def build_report(meta: dict, versions: list[dict], candidates: list[dict]) -> tuple[str, dict]:
     lines = ["# 标题候选", ""]
-    lines += [
+    lines.append(
         f"- 出句 `{meta['gen_model']}`　温度 `{meta['temperature']}`　"
-        f"{len(versions)} 个类型各 1 次，每次 {meta['count']} 条",
+        f"{len(versions)} 个类型各 1 次"
+    )
+    if meta.get("banned"):
+        lines.append(f"- 禁用词 `{meta['banned']}`")
+    lines += [
         f"- 初筛 `{meta['review_model'] or '未做'}`"
         + (f"　温度 `{meta['review_temperature']}`　每条 `{meta['review_samples']}` 次"
            if meta["review_model"] else ""),
@@ -432,15 +488,16 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(description="按提示词库出候选标题，可选初筛")
     parser.add_argument("--prompts", default=str(DEFAULT_PROMPTS), help="提示词库文件")
-    parser.add_argument("--count", type=int, default=DEFAULT_COUNT,
-                        help="每次要几条（提示词正文里也写着 5，改的时候一起改）")
+    parser.add_argument("--ban", default="",
+                        help="本轮禁用的关键词/句式，两个空格分隔；不给就不发这一行")
     parser.add_argument("--gen-temperature", type=float, default=1.0)
     parser.add_argument("--max-tokens", type=int, default=6000)
     parser.add_argument("--timeout", type=float, default=180)
     parser.add_argument("--base-url", default=os.environ.get("AMR_BASE_URL", DEFAULT_BASE_URL))
     parser.add_argument("--api-key", default="")
     parser.add_argument("--proxy", default="", help="HTTP 代理；不填走环境变量或系统代理")
-    parser.add_argument("--workers", type=int, default=5, help="出句并发数，默认 5")
+    parser.add_argument("--gen-model", default=DEFAULT_GEN_MODEL,
+                        help="出句模型；默认 gemini-4-argon，换别的只用于验证链路，产出不进定稿")
     parser.add_argument("--review-model", default=DEFAULT_REVIEW_MODEL)
     parser.add_argument("--review-temperature", type=float, default=1.0)
     parser.add_argument("--review-samples", type=int, default=1)
@@ -450,22 +507,22 @@ def main() -> int:
     parser.add_argument("--out-dir", default="", help="报告目录，默认 .dsh/tmp/titles/<时间戳>")
     args = parser.parse_args()
 
-    if args.count < 1:
-        parser.error("--count 必须是正数")
-
     parsed = parse_versions(Path(args.prompts).read_text(encoding="utf-8-sig"))
     if not parsed:
         parser.error(f"{args.prompts} 里没解析到 `# 类型名` 段落")
-    versions = [
-        {"type": name, "prompt": prompt, "send": build_user_prompt(prompt, args.count),
-         "titles": [], "raw": "", "error": "", "seconds": 0.0}
-        for name, prompt in parsed
-    ]
+    versions = []
+    for index, (name, prompt) in enumerate(parsed):
+        body = apply_bans(prompt, args.ban)
+        versions.append({"type": name, "prompt": body,
+                         "send": build_user_prompt(body, followup=index > 0),
+                         "titles": [], "raw": "", "error": "", "seconds": 0.0})
     print(f"提示词库 {Path(args.prompts).name}：{'、'.join(v['type'] for v in versions)}"
-          f"（各 1 次，每次 {args.count} 条）")
+          f"（同一会话串行 {len(versions)} 次）")
+    if args.ban.strip():
+        print(f"禁用词：{args.ban.strip()}")
 
     if args.dry_run:
-        print(f"\n将发出 {len(versions)} 次出句（{DEFAULT_GEN_MODEL}）"
+        print(f"\n将发出 {len(versions)} 次出句（{args.gen_model}）"
               + (f" + 每条约 1 次初筛（{args.review_model}）" if args.review else "")
               + "；--dry-run 不联网。")
         for version in versions:
@@ -478,9 +535,9 @@ def main() -> int:
         ROOT / ".dsh" / "tmp" / "titles" / stamp
     )
     meta = {
-        "gen_model": DEFAULT_GEN_MODEL,
+        "gen_model": args.gen_model,
         "temperature": args.gen_temperature,
-        "count": args.count,
+        "banned": args.ban.strip(),
         "review_model": args.review_model if args.review else "",
         "review_temperature": args.review_temperature,
         "review_samples": args.review_samples,
@@ -498,26 +555,43 @@ def main() -> int:
 
     api_key = load_api_key(args.api_key)
 
-    def generate(version: dict) -> dict:
+    def generate(version: dict, messages: list[dict]) -> dict:
+        """在同一个会话里发一条：历史里已有前面几轮的问答。"""
         started = time.perf_counter()
+        usage: dict = {}
         try:
             raw = chat_completion(
-                api_key, args.base_url, DEFAULT_GEN_MODEL,
-                [{"role": "user", "content": version["send"]}],
+                api_key, args.base_url, args.gen_model,
+                messages + [{"role": "user", "content": version["send"]}],
                 args.gen_temperature, args.max_tokens, args.timeout, args.proxy,
+                usage_sink=usage,
             )
             titles = parse_titles(raw)
             error = "" if titles else "没有解析出标题"
         except Exception as exc:  # noqa: BLE001 - 单个类型失败不拖垮整批
             raw, titles, error = "", [], f"{type(exc).__name__}: {exc}"
         print(f"  {version['type']}：{len(titles)} 条，"
-              f"{time.perf_counter() - started:.1f}s" + (f"　← {error}" if error else ""))
+              f"{time.perf_counter() - started:.1f}s"
+              + (f"，{format_usage(usage)}" if usage else "")
+              + (f"　← {error}" if error else ""))
         return {**version, "titles": titles, "raw": raw, "error": error,
+                "usage": usage,
                 "seconds": round(time.perf_counter() - started, 1)}
 
-    with ThreadPoolExecutor(max_workers=max(1, min(args.workers, len(versions)))) as pool:
-        futures = [pool.submit(generate, version) for version in versions]
-        versions = [future.result() for future in futures]
+    history: list[dict] = []
+    for index, version in enumerate(versions):
+        versions[index] = generate(version, history)
+        done = versions[index]
+        if done["raw"]:
+            history += [{"role": "user", "content": done["send"]},
+                        {"role": "assistant", "content": done["raw"]}]
+
+    prompt_total = sum(int((v.get("usage") or {}).get("prompt_tokens", 0)) for v in versions)
+    cached_total = sum(
+        int(((v.get("usage") or {}).get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+        for v in versions)
+    if prompt_total:
+        print(f"  合计 prompt {prompt_total}（缓存 {cached_total}）")
 
     seen: set[str] = set()
     for version in versions:
