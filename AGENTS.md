@@ -93,6 +93,7 @@ video_icon_detect/
 │   │   ├── dump_cookie_key.py       # 解 Local State 的 DPAPI 密钥（配合上一个）
 │   │   ├── refresh_stats_public.py  # 无登录态：公开 view 接口原地刷新既有快照（+ --extra-bvid 补新稿）
 │   │   ├── title_types.py           # 18 个标题类型归属 + 各类型最高播放标题（读 标题类型库.md 的定义）
+│   │   ├── supplement_stats.py      # 补报表：现行格式分位/形态变量/周度/类型补列/动作归类/题材族/互动
 │   │   └── analyze_stats.py         # 分期/成熟度/闸门/档位/题材族报表（快照与基准日参数化）
 │   └── titles/                      # 标题出句（Python，手动触发）
 │       ├── gen_titles.py            # 提示词库各类型出句（`--ban` 填禁用词行，`--review` 才加初筛；不分配、不写标题）
