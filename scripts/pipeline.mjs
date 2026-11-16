@@ -32,7 +32,8 @@
  *   --force              不跳过已投稿的目录（重投）+ 稿件列表查不到也硬跑
  *   --profile <名字>     阶段1 指定 ChatGPT 账号（转发给 chatgpt_cover.mjs）
  *   --bili-port <n>      阶段2 的 CDP 端口（默认 9235）
- *   --topic / --time / --upload-wait / --login-wait   转发给 bili_upload.mjs
+ *   --topic / --tags / --time / --upload-wait / --login-wait   转发给 bili_upload.mjs
+ *                         （--tags 不传就用 bili_upload 的默认标签组；--tags none 表示不设标签）
  *
  * 退出码：0 = 全部符合预期；2 = 有失败/结果未确认；1 = 参数或前置条件不对
  */
@@ -68,13 +69,14 @@ const ALLOW_RAW = has('--allow-raw-cover');
 const ROOT = val('--root', null);
 const DIRS = val('--dirs', null);
 const TOPIC = val('--topic', null);
+const TAGS = val('--tags', null); // 覆盖 bili_upload 的默认标签组
 const TIME = val('--time', null);
 const PROFILE = val('--profile', null);
 const BILI_PORT = Number(val('--bili-port', String(DEFAULT_BILI_PORT)));
 const UPLOAD_WAIT = val('--upload-wait', null);
 const LOGIN_WAIT = val('--login-wait', null);
 
-const VALUE_OPTS = ['--root', '--dirs', '--topic', '--time', '--profile', '--bili-port', '--upload-wait', '--login-wait'];
+const VALUE_OPTS = ['--root', '--dirs', '--topic', '--tags', '--time', '--profile', '--bili-port', '--upload-wait', '--login-wait'];
 const optIdx = new Set(VALUE_OPTS.map((f) => args.indexOf(f) + 1).filter((i) => i > 0));
 const POS = args.find((a, i) => !a.startsWith('--') && !optIdx.has(i));
 const ROOT_ARG = ROOT ?? POS;
@@ -195,6 +197,7 @@ const uploadCmd = ['--root', ROOT_ARG, '--dirs', uploadDirs.join(','), '--port',
 if (SUBMIT) uploadCmd.push('--submit');
 if (FORCE) uploadCmd.push('--force');
 if (TOPIC) uploadCmd.push('--topic', TOPIC);
+if (TAGS) uploadCmd.push('--tags', TAGS);
 if (TIME) uploadCmd.push('--time', TIME);
 if (UPLOAD_WAIT) uploadCmd.push('--upload-wait', UPLOAD_WAIT);
 if (LOGIN_WAIT) uploadCmd.push('--login-wait', LOGIN_WAIT);
