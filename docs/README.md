@@ -7,9 +7,10 @@
 配套技能：`bilibili-title-cover`（工作区技能，位于 `.dsh/skills/bilibili-title-cover/SKILL.md`）。
 技能正文是规则的事实来源，下列文档是它读取的资料。
 
-出句工具：`python scripts/titles/gen_titles.py`（按提示词库各类型出句，默认不做模型初筛；不负责分配与写入），提示词库在 `scripts/titles/prompt_all.md`。候选在会话里由用户挑。调用会收费，先 `--dry-run` 看请求。
+出句工具：`python scripts/titles/gen_titles.py`（按提示词库各类型出句，默认不做模型初筛；不负责分配与写入），提示词库在 `scripts/titles/prompt_all.md`。候选在会话里由用户挑。调用会收费，先 `--dry-run` 看请求。建库用 `python scripts/titles/gen_library.py --type T01`（单个类型 3 轮 × 5 条，同会话串行；只出候选、不写库），提示词在 `scripts/titles/prompt_lib.md`；审核通过的句子用 `python scripts/titles/add_titles.py` 追加进 `基础标题库.md`。出句与建库的接口调用都走共享的 `src/icon_detect/llm/`：脚本只传 messages，模块不注入提示词；换接口或模型只改 `AMR_BASE_URL` / `AMR_MODEL`（环境变量或仓库根目录 `.env`），脚本不用动。
 
 - [标题类型库](titles/标题类型库.md)：句式类型与真实样本、每周轮换表
+- [基础标题库](titles/基础标题库.md)：审核通过的短句种子库，按类型分组
 - [反向标题库](titles/反向标题库.md)：按毛病分类的禁用表达与原因
 - [历史标题](titles/历史标题.md)：已发布、定时与本地定稿记录（发布时间均为北京时间 GMT+8）
 
