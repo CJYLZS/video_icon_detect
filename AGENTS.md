@@ -46,6 +46,7 @@ video_icon_detect/
 ├── main.py                          # Thin CLI entrypoint (adds src/ to sys.path)
 ├── src/icon_detect/                 # Main package
 │   ├── constants.py                 # All path/algorithm constants (merged from paths.py + scatter)
+│   ├── llm/                         # 共享 LLM 调用层：端点配置（config）+ chat 客户端（client）
 │   ├── detection/                   # Detection core
 │   │   ├── roi.py                   # ROI crop, binarize, template match (ZNCC + binary similarity)
 │   │   ├── classifier.py            # CNN binary classifier (ConvNet on binarized ROIs)
@@ -95,13 +96,16 @@ video_icon_detect/
 │   │   ├── title_types.py           # 18 个标题类型归属 + 各类型最高播放标题（读 标题类型库.md 的定义）
 │   │   ├── supplement_stats.py      # 补报表：现行格式分位/形态变量/周度/类型补列/动作归类/题材族/互动
 │   │   └── analyze_stats.py         # 分期/成熟度/闸门/档位/题材族报表（快照与基准日参数化）
-│   └── titles/                      # 标题出句（Python，手动触发）
-│       ├── gen_titles.py            # 提示词库各类型出句（`--ban` 填禁用词行，`--review` 才加初筛；不分配、不写标题）
-│       └── prompt_all.md            # 提示词库（按 `# 类型名` 分段，唯一来源）
+│   └── titles/                      # 标题出句与建库（Python，手动触发）
+│       ├── gen_titles.py            # 每日出句：prompt_all.md 五种各一次（`--ban` 填禁用词行，`--review` 才加初筛；不分配、不写标题）
+│       ├── gen_library.py           # 建库出句：单个类型 3 轮 × 5 条，同会话串行；只出候选、不写库
+│       ├── add_titles.py            # 审核通过后把短句追加进 基础标题库.md（归一化去重、拒绝超长）
+│       ├── prompt_all.md            # 每日出句的提示词库（按 `# 类型名` 分段）
+│       └── prompt_lib.md            # 建库提示词库（按 `# T01 类型名` 分段，一次一种）
 ├── docs/                            # 说明与标题资料（索引见 docs/README.md）
 │   ├── publishing.md                # 封面生成 + 投稿流水线
 │   ├── cover-candidates.md          # JEV 候选封面扫描
-│   ├── titles/                      # 标题库 / 反向标题库 / 历史标题
+│   ├── titles/                      # 标题类型库 / 基础标题库 / 反向标题库 / 历史标题
 │   └── analytics/                   # 播放量分析 + reports/
 ├── .dsh/skills/bilibili-title-cover/SKILL.md   # 标题命名技能（工作区技能）
 └── template/                        # Template & classifier resources
@@ -254,10 +258,12 @@ speed         = base_sec / quantum = base_sec * bpm / (beats * 60)
 
 技能 `.dsh/skills/bilibili-title-cover/SKILL.md`（工作区技能，会话技能目录里名为 `bilibili-title-cover`）是标题规则的事实来源：创作原则、提示词库、14 天查重、编号格式都在技能正文里，**改规则改技能，不要在这里复制一份**。
 
-- 资料在 `docs/titles/`（`标题类型库.md` / `反向标题库.md` / `历史标题.md`）与 `docs/analytics/播放量分析.md`；索引见 `docs/README.md`。
+- 资料在 `docs/titles/`（`标题类型库.md` / `基础标题库.md` / `反向标题库.md` / `历史标题.md`）与 `docs/analytics/播放量分析.md`；索引见 `docs/README.md`。
 - 定稿 `标题.txt` 在**工作区之外**的 `F:\video_edit\final_backup\<年.月>\<MMDD>\`，只读不复制。查重必须遍历该根目录所有日期目录的 `标题.txt`，不能只读 `历史标题.md`。
 - **标题设计不读视频素材。** 不看视频、不抽帧、不看 `封面.jpg`、不读 `<MMDD>.json`、不量成片时长；击杀数、导弹发数、地图、胜负、时长都不进短句，也不据此选写作方向。该目录里参与标题的只有 `标题.txt`；`战局统计.txt` 仅用于写 `N杀！` 前缀时取「淘汰」数。
-- 出句工具只做一件事：`python scripts/titles/gen_titles.py` 把 `scripts/titles/prompt_all.md` 的五种类型在**同一会话里串行**发 5 次给 `gemini-4-argon`（每次 5 条，第 2 条起自动带「再帮我设计…」与「不要和之前设计的标题重复」）。每型条数只由正文的「设计 5 个」决定，工具只追加一行输出格式（一行一条、不要编号/解释/引号），**不补条数行、也没有命令行开关**；改条数就是改正文，五个类型一起改。`--ban "词1  词2"`（两个空格分隔）填进每型末尾那行禁用词，不给就整行不发。**默认不做模型审查**：候选原样摆到会话里由用户挑，`--review` 才加一步 `deepseek-v4.1-flash` 初筛，且只作参考。模型固定；候选报告在 `.dsh/tmp/titles/`；接口 key 从环境变量 `AMR_API_KEY` 或仓库根目录 `.env` 读。查重、分配到哪一期、写 `标题.txt` 都在会话里做，工具不碰定稿目录。调用会收费，没有用户批准不跑真接口（`--dry-run` 只打印请求）。
+- 出句工具只做一件事：`python scripts/titles/gen_titles.py` 把 `scripts/titles/prompt_all.md` 的五种类型在**同一会话里串行**发 5 次给 `gemini-4-carbon`（每次 5 条，第 2 条起自动带「再帮我设计…」与「不要和之前设计的标题重复」）。每型条数只由正文的「设计 5 个」决定，工具只追加一行输出格式（一行一条、不要编号/解释/引号），**不补条数行、也没有命令行开关**；改条数就是改正文，五个类型一起改。`--ban "词1  词2"`（两个空格分隔）填进每型末尾那行禁用词，不给就整行不发。**默认不做模型审查**：候选原样摆到会话里由用户挑，`--review` 才加一步 `deepseek-v4.1-flash` 初筛，且只作参考。模型固定；候选报告在 `.dsh/tmp/titles/`；接口 key 从环境变量 `AMR_API_KEY` 或仓库根目录 `.env` 读。查重、分配到哪一期、写 `标题.txt` 都在会话里做，工具不碰定稿目录。调用会收费，没有用户批准不跑真接口（`--dry-run` 只打印请求）。
+- **接口调用统一走 `src/icon_detect/llm/`**（`LLMClient` / `chat_completion` / `LLMConfig`）：调用方只给 messages，模块不注入任何 system 提示词、不拼历史，单次费用只由调用正文决定。base_url / 模型 / key 按 **显式参数 → 环境变量（`AMR_BASE_URL` / `AMR_MODEL` / `AMR_API_KEY`）→ 仓库根目录 `.env` → 模块默认值** 解析，换端点或换模型不用改调用代码：`LLMClient().with_model("…")`、`LLMConfig.replace(base_url="…")`，或直接改环境变量。
+- 建库出句是另一个工具：`python scripts/titles/gen_library.py --type T01` 按 `scripts/titles/prompt_lib.md` 的单个类型在**同一会话串行**发 3 轮、每轮 5 条（第 2 轮起自动带「再帮我设计…」与「不要和之前设计的标题重复」），一次只跑一个类型，每类开跑前把完整请求给用户审核。候选在会话里逐条审，只有用户明确通过的句子才用 `python scripts/titles/add_titles.py --type T01 --titles "..."` 追加进 `docs/titles/基础标题库.md`：按类型库顺序建节、归一化去重、拒绝超过 60 字，编号不入库，库句不记播放量、发布时间与来源。`--dry-run` 只打印请求。
 - 标题生成是**手动触发**的，不接在 `clip` / `clip-batch` 里；投稿工具（`scripts/bili_upload.mjs`）把同级 `标题.txt` 当外部输入，缺失即失败。
 - `node scripts/update_history.mjs`（`--fix` 回写，写入前备份 `.bak`）从 B 站稿件管理拉取真实标题/状态，同步 `docs/titles/历史标题.md`；时间统一按北京时间 GMT+8。脚本从自身位置解析工作区根目录，须在 `scripts/` 下运行。
 
@@ -283,7 +289,7 @@ python tools/classify_dir.py data/test -o output/roi_results --save-roi
 
 ## Development
 
-- **Tests**: `pytest tests/ -q -p no:cacheprovider` (301 tests: 17 CLI mode（含采样率默认 60fps）+ 17 ROI 管道（整帧/窄带判定等价、几何、filter 构造）+ 5 判定批处理（分类器批量等价、OCR 并发等价、帧序不变）+ 11 分段并行导出（分发顺序、并行路数、命令构造、失败传播、真跑拼接）+ 38 auto-cut (cut-button/filter-graph/recipe/manifest/suffix-resolution/OCR 锚点透传) + 81 main-pipeline layout/recipe-cache/stats-parser/map-correction/tail-overlap-dedup/归一化起点/尾段与节拍交互/导弹图标重叠合并/落地 OCR 消失判定 + 42 节拍量化 + 11 节拍真实数据 + 7 cover-candidate + 53 cover-review + 19 标题工具（纯函数，不调接口，含禁用词行、续发改写、只追加输出格式、usage 格式化）; the cache plugin is blocked by the file sandbox).
+- **Tests**: `pytest tests/ -q -p no:cacheprovider` (329 tests: 17 CLI mode（含采样率默认 60fps）+ 17 ROI 管道（整帧/窄带判定等价、几何、filter 构造）+ 5 判定批处理（分类器批量等价、OCR 并发等价、帧序不变）+ 11 分段并行导出（分发顺序、并行路数、命令构造、失败传播、真跑拼接）+ 38 auto-cut (cut-button/filter-graph/recipe/manifest/suffix-resolution/OCR 锚点透传) + 81 main-pipeline layout/recipe-cache/stats-parser/map-correction/tail-overlap-dedup/归一化起点/尾段与节拍交互/导弹图标重叠合并/落地 OCR 消失判定 + 42 节拍量化 + 11 节拍真实数据 + 7 cover-candidate + 53 cover-review + 47 标题工具与 LLM 客户端（配置解析/请求体/usage/重试与鉴权分流，出句、初筛与建库的纯函数，不调接口）; the cache plugin is blocked by the file sandbox).
 - **Dependencies**: managed via `uv pip install`. `requirements.txt` lists 6 packages (opencv-python, numpy, torch, rapidocr, onnxruntime, pytest).
 - GPU (CUDA) is optional; PyTorch falls back to CPU.
 - Template files live in `template/` and are required for detection. `template/icon_classifier.pt` is optional but required for the default classifier-only mode.

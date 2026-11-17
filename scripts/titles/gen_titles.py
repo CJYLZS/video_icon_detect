@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""gen_titles.py —— 用提示词库调 gemini-4-argon 出候选标题，可选接模型初筛。
+"""gen_titles.py —— 用提示词库调 gemini-4-carbon 出候选标题，可选接模型初筛。
 
 用法：
     # 只打印将发出的请求，不联网、不花钱
@@ -24,9 +24,11 @@
     - 五个类型在**同一个会话里串行**发出：上一轮的回答留在 history 里，第 2 条起自动改成
       「再帮我设计 5 个…」并加一句「不要和之前设计的标题重复。」，避免五批各自看不见彼此、
       把同一个钩子写五遍。
-    - 出句固定 `gemini-4-argon`。默认不做模型审查：候选原样交用户在会话里挑。
+    - 出句固定 `gemini-4-carbon`。默认不做模型审查：候选原样交用户在会话里挑。
       `--review` 才会调 `deepseek-v4.1-flash` 按四条标准判 pass / borderline / fail，
       `keep` / `maybe` / `drop` 由四条机械算出，不打分、不排名。
+    - 接口调用走 `src/icon_detect/llm/`：本文件只给 messages，客户端不注入任何提示词；
+      base_url / 模型 / key 按 显式参数 → 环境变量 → `.env` → 默认值 解析。
     - 本工具只产出候选：查重、分配到哪一期、写 `标题.txt` 都由主审在会话里做。
     - 每次出句都会产生费用：没有用户批准不要跑真接口，先用 `--dry-run` 把请求打印出来。
 """
@@ -35,21 +37,21 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import sys
 import time
-import urllib.error
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+
+from icon_detect import llm  # noqa: E402
+
 CN = timezone(timedelta(hours=8))
 
-DEFAULT_BASE_URL = "https://amr-link.open-design.ai/v1"
-DEFAULT_GEN_MODEL = "gemini-4-argon"
+DEFAULT_GEN_MODEL = llm.DEFAULT_MODEL
 DEFAULT_REVIEW_MODEL = "deepseek-v4.1-flash"
 DEFAULT_PROMPTS = ROOT / "scripts" / "titles" / "prompt_all.md"
 BAN_PLACEHOLDER = "{{BAN}}"
@@ -185,97 +187,6 @@ def parse_titles(raw: str, max_len: int = 60) -> list[str]:
     return unique
 
 
-# ---------------------------------------------------------------- 接口调用
-
-def load_api_key(explicit: str) -> str:
-    if explicit:
-        return explicit
-    env = os.environ.get("AMR_API_KEY", "").strip()
-    if env:
-        return env
-    env_file = ROOT / ".env"
-    if env_file.is_file():
-        for line in env_file.read_text(encoding="utf-8-sig").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            name, value = line.split("=", 1)
-            if name.strip() in ("AMR_API_KEY", "API_KEY"):
-                return value.strip().strip('"').strip("'")
-    raise SystemExit(
-        "缺少 AMR_API_KEY：设置环境变量 AMR_API_KEY，或在仓库根目录 .env 里写一行 "
-        "AMR_API_KEY=sk-..."
-    )
-
-
-def format_usage(usage: dict) -> str:
-    """把 usage 压成一行：prompt 总量、其中命中缓存的部分、completion。"""
-    if not usage:
-        return ""
-    prompt = usage.get("prompt_tokens", 0)
-    details = usage.get("prompt_tokens_details") or {}
-    cached = details.get("cached_tokens") or details.get("cached_read_tokens") or 0
-    completion = usage.get("completion_tokens", 0)
-    return f"prompt {prompt}（缓存 {cached}）／completion {completion}"
-
-
-def chat_completion(api_key: str, base_url: str, model: str, messages: list[dict],
-                    temperature: float, max_tokens: int, timeout: float,
-                    proxy: str = "", json_mode: bool = False,
-                    usage_sink: dict | None = None) -> str:
-    """单次 chat/completions；5xx 与超时重试 4 次，4xx 直接抛。"""
-    url = base_url.rstrip("/") + "/chat/completions"
-    handlers = [urllib.request.ProxyHandler({"http": proxy, "https": proxy})] if proxy else []
-    opener = urllib.request.build_opener(*handlers)
-
-    last_error: Exception | None = None
-    for attempt in range(4):
-        body: dict = {
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }
-        if json_mode:
-            body["response_format"] = {"type": "json_object"}
-        request = urllib.request.Request(
-            url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), method="POST",
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-        )
-        try:
-            with opener.open(request, timeout=timeout) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-            choices = payload.get("choices") or []
-            content = (choices[0].get("message") or {}).get("content") if choices else ""
-            if isinstance(content, list):  # 兼容分片返回
-                content = "".join(part.get("text", "") for part in content
-                                  if isinstance(part, dict))
-            content = (content or "").strip()
-            if usage_sink is not None:
-                usage_sink.update(payload.get("usage") or {})
-            if not content:
-                raise RuntimeError(
-                    "模型返回空内容：" + json.dumps(payload, ensure_ascii=False)[:300]
-                )
-            return content
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:500]
-            if exc.code in (401, 403):
-                raise RuntimeError(f"鉴权失败（HTTP {exc.code}）：{detail}；先查 AMR_API_KEY") from exc
-            if exc.code == 400 and json_mode:  # 有的兼容接口不认 response_format
-                json_mode = False
-                last_error = exc
-                continue
-            if exc.code in (400, 404, 422):
-                raise RuntimeError(f"请求被拒（HTTP {exc.code}）：{detail}") from exc
-            last_error = exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            last_error = exc
-        if attempt < 3:
-            time.sleep(min(1.5 * (2 ** attempt), 8))
-    raise RuntimeError(f"调用失败（重试 4 次）：{last_error}")
-
-
 # ---------------------------------------------------------------- 初筛
 
 def parse_review(raw: str) -> dict:
@@ -344,8 +255,8 @@ def aggregate(samples: list[dict]) -> tuple[dict, float]:
     return merged, round(agree, 2)
 
 
-def review_one(api_key: str, base_url: str, model: str, title: str, temperature: float,
-               timeout: float, proxy: str, attempts: int = 3) -> dict | None:
+def review_one(client: llm.LLMClient, title: str, temperature: float,
+               attempts: int = 3) -> dict | None:
     """审一条标题；解析失败重发，仍失败返回 None 由调用方记账。"""
     messages = [
         {"role": "system", "content": REVIEW_SYSTEM},
@@ -354,13 +265,13 @@ def review_one(api_key: str, base_url: str, model: str, title: str, temperature:
     last: Exception | None = None
     for attempt in range(max(1, attempts)):
         try:
-            raw = chat_completion(api_key, base_url, model, messages, temperature,
-                                  3000, timeout, proxy, json_mode=True)
+            raw = client.chat(messages, temperature=temperature,
+                              max_tokens=3000, json_mode=True).text
             return parse_review(raw)
+        except llm.LLMAuthError:
+            raise
         except Exception as exc:  # noqa: BLE001 - 单条失败不拖垮整批
             last = exc
-            if "鉴权失败" in str(exc):
-                raise
             if attempt < attempts - 1:
                 time.sleep(min(1.5 * (attempt + 1), 4))
     print(f"  初筛失败（{attempts} 次）：{title!r} —— {type(last).__name__}: {last}",
@@ -368,18 +279,14 @@ def review_one(api_key: str, base_url: str, model: str, title: str, temperature:
     return None
 
 
-def review_titles(api_key: str, base_url: str, model: str, titles: list[str],
-                  temperature: float, samples: int, workers: int, timeout: float,
-                  proxy: str) -> dict[str, dict]:
+def review_titles(client: llm.LLMClient, titles: list[str], temperature: float,
+                  samples: int, workers: int) -> dict[str, dict]:
     """逐条初筛，返回 {短句: {criteria, note, triage, agreement, samples}}。"""
     tasks = [(title, index) for title in titles for index in range(max(1, samples))]
     raw: dict[str, list[dict]] = {title: [] for title in titles}
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        futures = {
-            pool.submit(review_one, api_key, base_url, model, title,
-                        temperature, timeout, proxy): title
-            for title, _ in tasks
-        }
+        futures = {pool.submit(review_one, client, title, temperature): title
+                   for title, _ in tasks}
         for future in as_completed(futures):
             title = futures[future]
             data = future.result()
@@ -493,11 +400,12 @@ def main() -> int:
     parser.add_argument("--gen-temperature", type=float, default=1.0)
     parser.add_argument("--max-tokens", type=int, default=6000)
     parser.add_argument("--timeout", type=float, default=180)
-    parser.add_argument("--base-url", default=os.environ.get("AMR_BASE_URL", DEFAULT_BASE_URL))
+    parser.add_argument("--base-url", default="",
+                        help="接口地址；不填走 AMR_BASE_URL / .env / 默认值")
     parser.add_argument("--api-key", default="")
     parser.add_argument("--proxy", default="", help="HTTP 代理；不填走环境变量或系统代理")
     parser.add_argument("--gen-model", default=DEFAULT_GEN_MODEL,
-                        help="出句模型；默认 gemini-4-argon，换别的只用于验证链路，产出不进定稿")
+                        help=f"出句模型；默认 {DEFAULT_GEN_MODEL}，换别的只用于验证链路，产出不进定稿")
     parser.add_argument("--review-model", default=DEFAULT_REVIEW_MODEL)
     parser.add_argument("--review-temperature", type=float, default=1.0)
     parser.add_argument("--review-samples", type=int, default=1)
@@ -553,26 +461,32 @@ def main() -> int:
             {"meta": meta, "versions": versions, "candidates": candidates},
             ensure_ascii=False, indent=2), encoding="utf-8")
 
-    api_key = load_api_key(args.api_key)
+    try:
+        api_key = llm.resolve_api_key(args.api_key)
+    except llm.LLMConfigError as exc:
+        parser.error(str(exc))
+    client = llm.LLMClient(llm.LLMConfig.from_env(
+        base_url=args.base_url, model=args.gen_model, api_key=api_key,
+        temperature=args.gen_temperature, max_tokens=args.max_tokens,
+        timeout=args.timeout, proxy=args.proxy,
+    ))
 
     def generate(version: dict, messages: list[dict]) -> dict:
         """在同一个会话里发一条：历史里已有前面几轮的问答。"""
         started = time.perf_counter()
         usage: dict = {}
         try:
-            raw = chat_completion(
-                api_key, args.base_url, args.gen_model,
+            raw = client.chat(
                 messages + [{"role": "user", "content": version["send"]}],
-                args.gen_temperature, args.max_tokens, args.timeout, args.proxy,
                 usage_sink=usage,
-            )
+            ).text
             titles = parse_titles(raw)
             error = "" if titles else "没有解析出标题"
         except Exception as exc:  # noqa: BLE001 - 单个类型失败不拖垮整批
             raw, titles, error = "", [], f"{type(exc).__name__}: {exc}"
         print(f"  {version['type']}：{len(titles)} 条，"
               f"{time.perf_counter() - started:.1f}s"
-              + (f"，{format_usage(usage)}" if usage else "")
+              + (f"，{llm.format_usage(usage)}" if usage else "")
               + (f"　← {error}" if error else ""))
         return {**version, "titles": titles, "raw": raw, "error": error,
                 "usage": usage,
@@ -608,10 +522,9 @@ def main() -> int:
     if args.review:
         print(f"\n初筛 {len(candidates)} 条（{args.review_model}）…")
         reviewed = review_titles(
-            api_key, args.base_url, args.review_model,
+            client.with_model(args.review_model),
             [item["sentence"] for item in candidates],
-            args.review_temperature, args.review_samples,
-            args.review_workers, args.timeout, args.proxy,
+            args.review_temperature, args.review_samples, args.review_workers,
         )
         for item in candidates:
             item.update(reviewed.get(item["sentence"], {"triage": "unreviewed"}))

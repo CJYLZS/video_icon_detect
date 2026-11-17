@@ -80,7 +80,7 @@ video_icon_detect/
 
 `clip` / `clip-batch` 默认在主剪辑完成后，对输出目录中的同名主成片执行 JEV 候选封面扫描；扫描结果写入 `<stem>/cover_candidates/`，仅作为人工挑选素材。JEV 服务未启动时提示并跳过，不影响剪辑。可用 `--no-cover-candidates` 关闭；`--cover-fps`、`--jev-url`、`--jev-model` 可调整采样和服务。标题生成、网页 ChatGPT 封面美化及投稿仍须手动单独触发。人工从 `cover_candidates/` 选一张放到视频同级目录并命名为 `封面.jpg`，然后可用 `node scripts/pipeline.mjs` 执行组合流水线。扫描与发布细节见 [候选封面说明](docs/cover-candidates.md) 和 [发布流水线说明](docs/publishing.md)。
 
-标题命名由工作区技能 `bilibili-title-cover`（`.dsh/skills/bilibili-title-cover/SKILL.md`）负责，标题类型、禁用表达与播放量资料在 `docs/titles/`、`docs/analytics/`，索引见 [文档索引](docs/README.md)。出句用 `python scripts/titles/gen_titles.py`（提示词库各类型 + `gemini-4-argon` 出候选，默认不做模型初筛，候选在会话里由用户挑；提示词在 `scripts/titles/prompt_all.md`，调用会收费，先 `--dry-run`；查重、分配与写入在会话里做）。素材与定稿 `标题.txt` 不在本仓库，位于 `F:\video_edit\final_backup\<年.月>\<MMDD>\`；`node scripts/update_history.mjs` 用于把 B 站稿件管理里的真实标题回写进 `docs/titles/历史标题.md`。
+标题命名由工作区技能 `bilibili-title-cover`（`.dsh/skills/bilibili-title-cover/SKILL.md`）负责，标题类型、禁用表达与播放量资料在 `docs/titles/`、`docs/analytics/`，索引见 [文档索引](docs/README.md)。出句用 `python scripts/titles/gen_titles.py`（提示词库各类型 + `gemini-4-carbon` 出候选，默认不做模型初筛，候选在会话里由用户挑；提示词在 `scripts/titles/prompt_all.md`，调用会收费，先 `--dry-run`；查重、分配与写入在会话里做）。素材与定稿 `标题.txt` 不在本仓库，位于 `F:\video_edit\final_backup\<年.月>\<MMDD>\`；`node scripts/update_history.mjs` 用于把 B 站稿件管理里的真实标题回写进 `docs/titles/历史标题.md`。
 
 封面选取由独立工作区技能 `bilibili-cover-select` 负责：全部候选拼图 → 前两天原封面对照 → 入围放大 → 保存原始 `封面.jpg` 供审查。配套 `tools/cover_review.py` 提供 `overview` / `shortlist` / `select`，不以 JEV 概率替代视觉判断，不覆盖已有封面、不自动投稿；命令与参数见 [封面选取工具与用法](docs/cover-selection.md)。
 
@@ -203,5 +203,6 @@ uv pip install pytest
 - `tools/` — 独立工具脚本
 - `tests/` — pytest 测试
 - `scripts/` — 手动触发的发布链路：`pipeline.mjs`（补封面 → 投稿）、`chatgpt_cover.mjs`、`bili_upload.mjs`、`update_history.mjs`（同步历史标题）、`titles/gen_titles.py`（标题出句，`--review` 才加初筛）
+- `src/icon_detect/llm/` — 共享 LLM 调用层：调用方只给 messages，不注入提示词；base_url / 模型 / key 按 显式参数 → 环境变量（`AMR_BASE_URL` / `AMR_MODEL` / `AMR_API_KEY`）→ 仓库根目录 `.env` → 默认值 解析
 - `docs/` — 说明与标题资料，索引见 [docs/README.md](docs/README.md)
 - `.dsh/skills/bilibili-title-cover/` — 标题命名技能（工作区技能，会话中名为 `bilibili-title-cover`）

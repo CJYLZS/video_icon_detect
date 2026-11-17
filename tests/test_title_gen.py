@@ -92,18 +92,6 @@ def test_first_prompt_stays_a_fresh_request():
     assert gt.FOLLOWUP_NOTE not in send
 
 
-def test_format_usage_prefers_cached_tokens_and_tolerates_missing():
-    assert gt.format_usage({
-        "prompt_tokens": 364, "completion_tokens": 600,
-        "prompt_tokens_details": {"cached_tokens": 128, "cached_read_tokens": 0},
-    }) == "prompt 364（缓存 128）／completion 600"
-    assert gt.format_usage({
-        "prompt_tokens": 86, "completion_tokens": 332,
-        "prompt_tokens_details": {"cached_read_tokens": 0},
-    }) == "prompt 86（缓存 0）／completion 332"
-    assert gt.format_usage({}) == ""
-
-
 def test_norm_key_ignores_punctuation_and_spaces():
     assert gt.norm_key("三秒一个，投降都排不上队") == gt.norm_key("三秒一个 投降都排不上队")
 
@@ -162,7 +150,7 @@ def test_aggregate_takes_majority_and_breaks_ties_to_borderline():
 
 def test_build_report_without_review_has_no_verdict_column():
     meta = {
-        "gen_model": "gemini-4-argon", "temperature": 1.0,
+        "gen_model": "gemini-4-carbon", "temperature": 1.0,
         "review_model": "", "review_temperature": 1.0, "review_samples": 1,
         "generated_at": "2026-11-10 11:00:00",
     }
@@ -179,7 +167,7 @@ def test_build_report_without_review_has_no_verdict_column():
 
 def test_build_report_lists_candidates_and_prompts():
     meta = {
-        "gen_model": "gemini-4-argon", "temperature": 1.0,
+        "gen_model": "gemini-4-carbon", "temperature": 1.0,
         "review_model": "deepseek-v4.1-flash", "review_temperature": 1.0,
         "review_samples": 1, "generated_at": "2026-11-10 11:00:00",
     }
