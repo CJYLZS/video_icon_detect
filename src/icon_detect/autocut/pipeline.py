@@ -207,7 +207,8 @@ def plan_autocut(
         ms, me = manifest.missile_span
         # 清单里所有时间（含 missile_span、missile_ocr_end_sec）都在**成片时间轴**，
         # 而这里扫描的就是成片本身，两者同一坐标系，锚点直接传即可
-        # （帧号由 landing 内部换算）。
+        # （帧号由 landing 内部换算）。**不要在源视频上扫**：长片定位与成片不一致，
+        # 实测 0101 源上 10.48s / 成片上 11.19s，视觉真值在成片那一侧。
         align_result = detect_missile_landing(
             video,
             start_frame=index.locate_first_at_or_after(ms),
@@ -217,6 +218,19 @@ def plan_autocut(
             anchor_sec=manifest.missile_ocr_end_sec,
             show_progress=show_progress,
         )
+        # 清单里的落地时刻是第一阶段"末次 OCR 命中 + 1 帧"的估计（只为定片头垫片），
+        # 成片重扫才是权威值；两者差得多说明第一阶段估歪了，值得在日志里点出来。
+        if (
+            show_progress
+            and align_result is not None
+            and manifest.missile_landing_sec is not None
+        ):
+            gap = abs(align_result.t_sec - manifest.missile_landing_sec)
+            if gap > 0.2:
+                print(
+                    f"  注意: 成片重扫落地切镜 {align_result.t_sec:.3f}s 与清单估计 "
+                    f"{manifest.missile_landing_sec:.3f}s 相差 {gap:.3f}s（以成片为准）"
+                )
 
     cut_frame = cut_result.frame_idx if cut_result is not None else total_frames
     if cut_frame <= split_frame:

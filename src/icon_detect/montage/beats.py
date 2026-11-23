@@ -14,8 +14,9 @@
 
       speed = base_sec / quantum = base_sec * bpm / (beats * 60)
 
-  历史常量 1.45 就是这个式子在 bpm=124.46、beats=4、base_sec=2.8 时的近似值
-  （精确值 1.452033）。现在 base_sec 与 bpm 都是参数，倍速只作为推导结果存在。
+  base_sec 与 bpm 都是参数，倍速只作为推导结果存在，不要手写。
+  兜底常量 `DEFAULT_SPEED`(1.45) 只给没有 `beat` 段的旧清单用；当前 BGM
+  （90 bpm、4 拍组、base_sec 2.8）由公式得 1.05。
 - 每个正文片段变速后的长度必须是 `beats` 的**整数倍**。不是整数倍的，把源区间
   补长到最近的整数倍。
 - **尾段**（源视频最后 `TAIL_APPEND_SEC` 秒，原速播放）不参与约束。
@@ -132,7 +133,7 @@ class BeatGrid:
     """一个 BPM 拍格。
 
     bpm       BGM 的实际速度（拍/分）。注意是【实际听到的速度】，不是母带速度：
-              素材若是 127bpm 的曲子按 0.98 倍速播放，这里应传 127*0.98=124.46。
+              素材若被变速过，这里要传变速后的速度（当前 BGM 是 90 bpm，未变速）。
     beats     一个拍组的拍数（默认 4）。
     base_sec  一个拍组在【源】时间轴上的长度（默认 2.8s，等于当前固定时长）。
     """
@@ -199,6 +200,8 @@ class QuantizeStats:
     merged: int = 0  # 空档不够借，并入下一段一起补
     unfilled: int = 0  # 借不到又没下一段可并（只可能是末段），交给调用方处理
     added_sec: float = 0.0  # 补长共引入的源时长
+    head_phase_pad_sec: float = 0.0  # 片头相位垫片补进的源秒数（0 = 本来就踩重拍）
+    head_phase_pad_pieces: int = 0  # 片头相位垫片由几段源区间拼成（够用时恒为 1）
 
     def summary_line(self, grid: BeatGrid) -> str:
         parts = [
@@ -216,6 +219,11 @@ class QuantizeStats:
         if self.unfilled:
             parts.append(f"末段待让出尾段空间 {self.unfilled}")
         parts.append(f"共补 {self.added_sec:.2f}s")
+        if self.head_phase_pad_sec > 0 or self.head_phase_pad_pieces:
+            parts.append(
+                f"片头相位垫片 {self.head_phase_pad_sec:.2f}s"
+                + (f"（{self.head_phase_pad_pieces} 段）" if self.head_phase_pad_pieces > 1 else "")
+            )
         return f"{' | '.join(parts)}（{grid.describe()}）"
 
 
@@ -471,3 +479,170 @@ def resolve_base_sec(
     if fixed_duration_frames and output_fps > 0:
         return fixed_duration_frames / output_fps
     return 2.8
+
+
+# ---------------------------------------------------------------------------
+# 片头相位垫片：把整条拍组网格平移到"击杀踩 BGM 重拍"的相位上
+# ---------------------------------------------------------------------------
+
+
+def bar_sec(grid: BeatGrid, beats_per_bar: int) -> float:
+    """BGM 一小节在输出时间轴上的长度（秒）。"""
+    return beats_per_bar * grid.beat_sec
+
+
+def grid_matches_bar(grid: BeatGrid, beats_per_bar: int) -> bool:
+    """拍组长度是否是 BGM 小节的正整数倍。
+
+    只有满足这一条，"补一次片头、后面每段的击杀都踩重拍"才成立：击杀按拍组间隔
+    重复，拍组不是小节整数倍时相位每次漂一小节的一部分。当前配置（4 拍拍组、
+    4 拍小节的 90bpm BGM）恒为 True。
+    """
+    bar = bar_sec(grid, beats_per_bar)
+    if bar <= _EPS:
+        return False
+    k = grid.quantum_sec / bar
+    return abs(k - round(k)) < 1e-6 and round(k) >= 1
+
+
+def head_phase_pad(
+    head_sec: float,
+    *,
+    landing_sec: float,
+    grid: BeatGrid,
+    kill_offset_sec: float,
+    downbeat_sec: float,
+    beats_per_bar: int,
+) -> float:
+    """片头需要补的源秒数，使每个拍组里的击杀落在 BGM 重拍上。
+
+    三个输入都在**拍组轴（1x，变速前）**上：
+    - `head_sec`：片头长度（播放序开头的导弹副本及其垫片）；
+    - `landing_sec`：落地切镜在这条轴上的位置（BGM 从这里进入，所以重拍网格的
+      原点是它）；
+    - `kill_offset_sec`：击杀在每段里的固定位置（`--pad-before`，默认 2.0s）。
+
+    推导（都换到输出轴）：击杀 = 片头 + 击杀偏移，重拍 = 落地 + 重拍相位 + k×小节；
+    片头补 `p` 后要求 `(片头+p+击杀偏移)/speed ≡ (落地/speed + 重拍相位) (mod 小节)`。
+    取 0 ≤ p < 一小节（多补一整小节只是白看一段画面）。
+
+    返回补长秒数（源时间轴）；已经踩上时返回 0.0。
+    """
+    if beats_per_bar <= 0 or landing_sec is None:
+        return 0.0
+    speed = grid.speed
+    bar_out = bar_sec(grid, beats_per_bar)
+    kill_out = kill_offset_sec / speed
+    target_out = (landing_sec / speed + downbeat_sec - kill_out) % bar_out
+    pad_out = (target_out - head_sec / speed) % bar_out
+    # 两端各自吸收浮点误差：差一小节的量级等于没差。
+    if pad_out < 1e-4 or bar_out - pad_out < 1e-4:
+        return 0.0
+    return pad_out * speed
+
+
+def free_span_ending_at(
+    point: float, occupied: list[tuple[float, float]], *, left_bound: float = 0.0
+) -> tuple[float, float]:
+    """紧贴 `point` 之前、未被占用的连续区间（返回 (start, point)）。
+
+    `point` 被某个占用区间跨过（`a < point < b`）时没有空闲，返回 `(point, point)`。
+    """
+    start = left_bound
+    for a, b in occupied:
+        if b <= point + _EPS:
+            start = max(start, b)
+        elif a < point - _EPS:
+            return point, point
+    if start >= point - _EPS:
+        return point, point
+    return start, point
+
+
+def free_intervals(
+    occupied: list[tuple[float, float]], *, left_bound: float, right_bound: float
+) -> list[tuple[float, float]]:
+    """边界内所有未被占用的连续区间（按起点排序）。"""
+    spans = sorted((max(left_bound, a), min(right_bound, b)) for a, b in occupied)
+    out: list[tuple[float, float]] = []
+    cursor = left_bound
+    for a, b in spans:
+        if b <= a + _EPS:
+            continue
+        if a > cursor + _EPS:
+            out.append((cursor, min(a, right_bound)))
+        cursor = max(cursor, b)
+    if cursor < right_bound - _EPS:
+        out.append((cursor, right_bound))
+    return [(a, b) for a, b in out if b - a > _EPS]
+
+
+def head_pad_pieces(
+    pad_sec: float,
+    *,
+    occupied: list[tuple[float, float]],
+    points: list[float],
+    left_bound: float = 0.0,
+    right_bound: float,
+) -> list[tuple[float, float]]:
+    """凑出 `pad_sec` 秒垫片的源区间，返回 [(start, end), ...]（按播放顺序）。
+
+    优先序按"贴着谁补"：先紧贴 `points[0]`（正文第一段的起点）往前取——补出来的
+    画面就是第一击的铺垫，播放上无缝；不够再紧贴 `points[1]`、`points[2]`…往前取；
+    还不够才动剩下的最长空闲区。取过的区间立刻记为占用，所以多段拼起来也不会重叠。
+
+    调用方负责在拿够之前把片头之后的每一段起点都放进 `points`；返回总长可能
+    短于 `pad_sec`（源视频里确实凑不出这么多空闲），由调用方如实记账。
+    """
+    remaining = pad_sec
+    pieces: list[tuple[float, float]] = []
+    used = list(occupied)
+    for point in points:
+        if remaining <= _EPS:
+            break
+        start, end = free_span_ending_at(point, used, left_bound=left_bound)
+        take = min(remaining, end - start)
+        if take > _EPS:
+            pieces.append((end - take, end))
+            used.append((end - take, end))
+            remaining -= take
+    if remaining > _EPS:
+        for start, end in sorted(
+            free_intervals(used, left_bound=left_bound, right_bound=right_bound),
+            key=lambda t: -(t[1] - t[0]),
+        ):
+            if remaining <= _EPS:
+                break
+            take = min(remaining, end - start)
+            if take > _EPS:
+                pieces.append((start, start + take))
+                used.append((start, start + take))
+                remaining -= take
+    return pieces
+
+
+def grid_breaks(pieces: list, grid: BeatGrid) -> list[tuple[int, float]]:
+    """返回起点脱离拍组网格的正文段（段索引, 偏差秒数）。
+
+    每个单元都补成 `base_sec` 的整数倍时，累计起点一定落在网格上；出现偏差说明
+    中间有单元**没补成**——导弹接导弹整段不补（`missile_run_unpadded`）、或补不
+    齐（`unfilled`）——从那里开始整条节奏都会漂。片头垫片只平移相位，修不了这种
+    漂移，所以要在规划阶段把它查出来。
+
+    `pieces` 只传**正文**片段（片头导弹副本不在网格上，传进来会误报）。
+    """
+    units = [
+        i
+        for i, p in enumerate(pieces)
+        if getattr(p, "type", "") not in (LEAD_TYPE, "tail")
+    ]
+    if not units:
+        return []
+    g0 = pieces[units[0]].start_sec
+    out: list[tuple[int, float]] = []
+    for i in units:
+        off = (pieces[i].start_sec - g0) % grid.base_sec
+        drift = min(off, grid.base_sec - off)
+        if drift > 1e-3:
+            out.append((i, drift))
+    return out

@@ -52,10 +52,17 @@ FIXED_DURATION_ACCEPT_MAX = 3.0
 DEFAULT_FIXED_DURATION_FRAMES = 168
 
 # ---- 节拍（BPM 量化）----
-# BGM 实际速度：母带 127bpm，按 0.98 倍速播放 -> 127*0.98 = 124.46 bpm。
-# 一个拍组 4 拍 = 1.928330s（输出时间轴），配 2.8s 源长度即得倍速 1.452033。
-DEFAULT_BPM = 124.46
+# BGM（data/bgm.wav，90.00 bpm 实测）就是 90 bpm，不做变速。
+# 一个拍组 4 拍 = 2.666667s（输出时间轴），配 2.8s 源长度即得倍速 1.05。
+DEFAULT_BPM = 90.0
 DEFAULT_BEATS = 4
+# BGM 的重拍（小节第 1 拍）在素材内的位置与每小节拍数：
+# data/bgm.wav 的第一个重拍落在素材第 0.6527s（开头有约 1 拍前奏，首样本非零），
+# 之后每 4 拍（= 一小节 = 2.666667s）一次，全程恒定。
+# 第一阶段据此补"片头相位垫片"，让击杀踩在重拍上（montage/beats.head_phase_pad）。
+# 换曲子必须重测这两个值：重拍位置决定垫片长度，拍数决定垫片周期。
+BGM_DOWNBEAT_SEC = 0.6527
+BGM_BEATS_PER_BAR = 4
 
 # ---- 导弹检测 ----
 MISSILE_ROI_X1 = 0.40

@@ -31,7 +31,9 @@ from pathlib import Path
 #   v7: 补长改为借"下一段起点之前的一截"（borrow），片段内容与 v1~v6 不同
 #   v8: 下一段是导弹片段时不再向它借开头，改回接在本段结尾之后（片段长度随之不同）
 #   v9: 导弹接导弹时既不往后补也不借（整段保持自然长度），片段长度随之不同
-AUTOCUT_RECIPE_VERSION = 9
+#  v10: 阶段一补"片头相位垫片"让击杀踩 BGM 重拍；BGM 入场点改用清单里的
+#        missile_landing_sec（阶段一在源视频上扫出来的同一个值），不再在成片上重扫
+AUTOCUT_RECIPE_VERSION = 10
 
 # 内嵌标记的前缀，便于从 comment 里辨识（用户自己写的 comment 不会被误判）
 _RECIPE_PREFIX = "autocut-v"

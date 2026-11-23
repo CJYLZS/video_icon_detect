@@ -7,16 +7,25 @@ import subprocess
 from dataclasses import replace
 from pathlib import Path
 
-from ..constants import DEFAULT_FIXED_DURATION_FRAMES, FIXED_DURATION_ACCEPT_MAX, FIXED_DURATION_ACCEPT_MIN, FFMPEG
+from ..constants import (
+    BGM_BEATS_PER_BAR,
+    BGM_DOWNBEAT_SEC,
+    DEFAULT_FIXED_DURATION_FRAMES,
+    FIXED_DURATION_ACCEPT_MAX,
+    FIXED_DURATION_ACCEPT_MIN,
+    FFMPEG,
+)
 from ..detection.infer import InferConfig, collect_combined, collect_hit_frame_indices
 from ..detection.missile import warmup_missile_ocr
 from ..utils.progress import print_step
 from ..video.index import load_or_build_index
+from .beats import grid_breaks
 from .planner import (
     ClipPlan,
     LabeledTimeRange,
     TimeRange,
     _fmt_range,
+    apply_head_phase_pad,
     build_clip_plan,
     save_clip_manifest,
     save_ranges_json,
@@ -205,6 +214,32 @@ def export_highlight_video(
     return output_path
 
 
+def _estimate_missile_landing(plan: ClipPlan, *, source_fps: float) -> float | None:
+    """估落地切镜在拍组轴（变速前）上的位置：末次导弹 OCR 命中 + 1 帧。
+
+    落地切镜 = "后自动引爆"文字消失的第一帧，所以它紧跟在末次命中之后；检测阶段
+    已经把每帧的命中结果算出来了（导弹片段的 `ocr_end_sec`），这里直接取用，
+    不再重扫一遍。
+
+    **不要在源视频上重扫**：源片段长，`FrameSource` 在长片上的定位与成片不一致，
+    实测 0101 同一段素材在源上扫出 10.48s、在成片上扫出 11.19s，而用 ffmpeg 抽帧
+    核对视觉真值落在成片那一侧（525.30s 有文字、525.70s 已切镜）。第二阶段本来
+    就在成片上重扫同一个判据，那里才是权威值；这里只需要够用来定片头垫片——差
+    一帧是拍组的 0.4%，听不出来。
+
+    返回 None 表示片头没有可用的导弹锚点（没有导弹片段 / 老清单），此时不补垫片。
+    """
+    # **只看播放序第一段**：BGM 就是从片头那一段的落地切镜进场的。后面（正文里）
+    # 还有导弹时不能拿它们的落地当入场点——那会让 BGM 在片头就按第二枚的相位进。
+    if not plan.clips:
+        return None
+    first = plan.clips[0]
+    anchor = getattr(first, "ocr_end_sec", None)
+    if first.type != "missile" or anchor is None:
+        return None
+    return max(0.0, (anchor - first.start_sec) + 1.0 / source_fps)
+
+
 def run_clip(
     config: InferConfig,
     *,
@@ -271,6 +306,22 @@ def run_clip(
         beat_pad=beat_pad,
     )
 
+    # ---- 片头相位垫片：让击杀踩 BGM 重拍 ----
+    # 落地切镜是 BGM 的入场点，也就是重拍网格的原点；片头（导弹副本）比一个拍组
+    # 多出多少，整条网格就偏多少。这里先估出落地时刻，再决定片头要补多长——
+    # 片头之后那段垫片是该期唯一会变长的内容，正文各段分毫不动。
+    if plan.beat_grid is not None and enable_missile and plan.head_count > 0:
+        landing = _estimate_missile_landing(plan, source_fps=config.fps)
+        if landing is not None:
+            plan = apply_head_phase_pad(
+                plan,
+                landing_sec=landing,
+                kill_offset_sec=pad_before,
+                downbeat_sec=BGM_DOWNBEAT_SEC,
+                beats_per_bar=BGM_BEATS_PER_BAR,
+                video_duration=index.duration_sec,
+            )
+
     if show_progress:
         print_step(2, 3, "规划剪辑区间...")
         print(f"      {plan.summary_line()}")
@@ -299,6 +350,28 @@ def run_clip(
             )
         if plan.beat_summary_line:
             print(f"      {plan.beat_summary_line}")
+        if plan.beat_grid is not None:
+            # 网格校验：正文里若出现"导弹连排不补 / 补不齐"，从那段起整条节奏会漂，
+            # 片头相位垫片修不了，必须在这里报出来（否则一路静默偏拍）。
+            breaks = [
+                (i, d) for i, d in grid_breaks(plan.clips[plan.head_count :], plan.beat_grid)
+            ]
+            if breaks:
+                head = "、".join(f"第 {i + plan.head_count + 1} 段偏 {d * 1000:.0f}ms" for i, d in breaks[:3])
+                print(
+                    f"      警告: 有 {len(breaks)} 处片段起点脱离拍组网格（{head}…）——"
+                    "后续击杀不再踩重拍，检查导弹连排/补不齐"
+                )
+        if plan.align_sec is not None:
+            if plan.head_pad_sec > 0:
+                print(
+                    f"      重拍对齐: 落地切镜 {plan.align_sec:.3f}s，片头补 {plan.head_pad_sec:.3f}s "
+                    f"-> 击杀落在 BGM 重拍（{BGM_BEATS_PER_BAR} 拍/小节，重拍相位 {BGM_DOWNBEAT_SEC:.4f}s）"
+                )
+            else:
+                print(
+                    f"      重拍对齐: 落地切镜 {plan.align_sec:.3f}s，片头无需补长（击杀已经踩重拍）"
+                )
         if plan.clip_merged_count:
             print(f"      （集锦区间重叠合并了 {plan.clip_merged_count} 段）")
         elif plan.clip_count == (plan.icon_event_count + plan.missile_event_count):
@@ -322,6 +395,8 @@ def run_clip(
         missile_pad_after=missile_pad_after if enable_missile else None,
         beat_grid=plan.beat_grid,
         beat_pad=plan.beat_pad,
+        missile_landing_sec=plan.align_sec,
+        head_pad_sec=plan.head_pad_sec if plan.beat_grid is not None else None,
     )
     if show_progress:
         print(f"      片段清单: {manifest_path}")

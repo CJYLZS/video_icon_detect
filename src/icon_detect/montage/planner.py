@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from ..constants import (
@@ -15,7 +15,7 @@ from ..constants import (
 from ..video.index import VideoPtsIndex
 # 借来的垫片类型（见 montage/beats.py）。它不是一个独立事件：紧跟在前一段之后
 # 播放、源区间紧贴后一段的开头，记账时不算成一段集锦。
-from .beats import LEAD_TYPE
+from .beats import LEAD_TYPE, head_pad_pieces, head_phase_pad
 
 
 @dataclass(frozen=True)
@@ -58,6 +58,9 @@ class ClipPlan:
     beat_stats: object | None = None  # 量化统计（montage.beats.QuantizeStats）
     beat_speed: float | None = None  # 由 BPM 推导出的精确倍速（第二阶段直接使用）
     beat_pad: str | None = None  # 补长策略（montage.beats.PAD_POLICIES），未量化时为 None
+    head_count: int = 0  # 播放序开头的导弹副本段数（片头；拍组网格从它之后开始）
+    head_pad_sec: float = 0.0  # 片头相位垫片补进的源秒数（0 = 本来就踩重拍）
+    align_sec: float | None = None  # 落地切镜在拍组轴（变速前）上的位置，第二阶段直接用
 
     @property
     def beat_summary_line(self) -> str | None:
@@ -529,6 +532,7 @@ def build_clip_plan(
     # 尾段长度 = 视频末尾 - 实际尾段起点；量化把起点后移时尾段相应变短
     tail_sec_used = max(0.0, index.duration_sec - tail_start)
     clips = append_video_tail(trimmed_body, index.duration_sec, tail_sec=tail_sec_used)
+    head_count = 0
     if missile_prefix and m_clips:
         # 前置的导弹副本保持完整区间（不参与上面的裁剪）：auto-cut 用清单首段的
         # 导弹区间（manifest.missile_span）定位落地切镜，截断会让 BGM 对齐失效。
@@ -536,6 +540,7 @@ def build_clip_plan(
         # 靠前（1115：垫片 50.6s、副本 423.7s），排序会把它挪到片头最前面；
         # m_clips 已经是播放序（副本 + 紧跟其后的垫片）。
         clips = m_clips + clips
+        head_count = len(m_clips)
     return ClipPlan(
         hit_frames=sorted(hit_frames),
         kills_before_merge=kills_before,
@@ -555,6 +560,79 @@ def build_clip_plan(
         beat_stats=stats,
         beat_speed=speed,
         beat_pad=beat_pad if grid is not None else None,
+        head_count=head_count,
+    )
+
+
+def apply_head_phase_pad(
+    plan: ClipPlan,
+    *,
+    landing_sec: float,
+    kill_offset_sec: float,
+    downbeat_sec: float,
+    beats_per_bar: int,
+    video_duration: float,
+) -> ClipPlan:
+    """在片头之后插一段"相位垫片"，把整条拍组网格挪到击杀踩重拍的位置。
+
+    只动**片头之后、正文第一段之前**这一段边界：片头（导弹副本）原样不动，所以
+    BGM 在落地切镜那一刻入场的位置不变；补出来的秒数记在片头名下，正文各段的
+    源区间、长度、击杀在段内的位置全部不变。垫片源区间按"先贴正文第一段起点往前、
+    不够再贴后面各段起点、最后用最长空闲区"的优先序取（montage.beats.head_pad_pieces），
+    取不到足够秒数时如实返回（`head_pad_sec` < 需要的量，拍子只能部分纠正）。
+
+    `landing_sec` 是落地切镜在拍组轴（变速前）上的位置，由第一阶段扫源视频得到
+    （与第二阶段同一套"文字消失"判据），同值写进清单供第二阶段直接使用。
+    """
+    grid = plan.beat_grid
+    if grid is None or plan.head_count <= 0 or plan.head_count > len(plan.clips):
+        return replace(plan, align_sec=landing_sec if grid is not None else None)
+    head = plan.clips[: plan.head_count]
+    body = plan.clips[plan.head_count :]
+    head_sec = sum(c.duration_sec for c in head)
+    need = head_phase_pad(
+        head_sec,
+        landing_sec=landing_sec,
+        grid=grid,
+        kill_offset_sec=kill_offset_sec,
+        downbeat_sec=downbeat_sec,
+        beats_per_bar=beats_per_bar,
+    )
+    if need <= 0.0:
+        return replace(plan, align_sec=landing_sec, head_pad_sec=0.0)
+    occupied = [(c.start_sec, c.end_sec) for c in plan.clips]
+    # 第一个取点要沿"片头末尾那段连续内容"往前延伸：片头最后一段（量化给导弹补的
+    # 垫片）通常紧贴正文第一段起点，如果直接拿正文起点当取点，那段垫片本身会被
+    # 当成占用、判成"前面没空了"，垫片就跳到后面某一击的前面去——画面顺序会跳。
+    extend_from = body[0].start_sec
+    if head and abs(head[-1].end_sec - extend_from) < 1e-6:
+        extend_from = head[-1].start_sec
+        for prev in reversed(head[:-1]):
+            if abs(prev.end_sec - extend_from) < 1e-6:
+                extend_from = prev.start_sec
+            else:
+                break
+    pieces = head_pad_pieces(
+        need,
+        occupied=occupied,
+        points=[extend_from, *[c.start_sec for c in body]],
+        left_bound=0.0,
+        right_bound=video_duration,
+    )
+    pads = [
+        LabeledTimeRange(start_sec=a, end_sec=b, type=LEAD_TYPE) for a, b in pieces if b > a
+    ]
+    added = sum(p.duration_sec for p in pads)
+    stats = plan.beat_stats
+    if stats is not None:
+        stats.head_phase_pad_sec += added
+        stats.head_phase_pad_pieces += len(pads) if pads else 0
+    return replace(
+        plan,
+        clips=[*head, *pads, *body],
+        head_pad_sec=added,
+        align_sec=landing_sec,
+        beat_stats=stats,
     )
 
 
@@ -610,6 +688,8 @@ def save_clip_manifest(
     missile_pad_after: float | None = None,
     beat_grid: object | None = None,
     beat_pad: str | None = None,
+    missile_landing_sec: float | None = None,
+    head_pad_sec: float | None = None,
 ) -> None:
     segments: list[dict] = []
     output_offset = 0.0
@@ -666,6 +746,10 @@ def save_clip_manifest(
     if missile_pad_after is not None:
         # auto-cut 第二阶段据此确定落地切镜搜索后缀（导弹片段 = 末次 OCR 命中 + 该秒数）
         payload["missile_pad_after_sec"] = round(missile_pad_after, 3)
+    if missile_landing_sec is not None:
+        # 落地切镜在**输出时间轴**（变速前）上的位置：第一阶段在源视频上按
+        # "后自动引爆"文字消失判出来的，第二阶段直接用它当 BGM 入场点，不再重扫。
+        payload["missile_landing_sec"] = round(missile_landing_sec, 3)
     if beat_grid is not None:
         # 第二阶段据此推导倍速（不再手写常量），并可在缓存配方里体现节拍参数。
         payload["beat"] = {
@@ -679,6 +763,10 @@ def save_clip_manifest(
             # 补长策略（borrow / tail）：只作留痕与对照，
             # 第二阶段不读它；换成另一套策略重跑时靠它区分两版成片。
             payload["beat"]["pad"] = beat_pad
+        if head_pad_sec is not None:
+            # 片头相位垫片补进的源秒数：只作留痕（第二阶段靠 missile_landing_sec 定位，
+            # 不据此改滤镜），但它解释了片头为什么比导弹副本本身长。
+            payload["beat"]["head_pad_sec"] = round(head_pad_sec, 3)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")

@@ -507,3 +507,241 @@ class TestQuantizeIsolated:
         for r in out:
             assert r.end_sec <= 15.0 + 1e-9
             assert r.start_sec >= 9.9 - 1e-9
+
+
+class TestHeadPhasePad:
+    """片头相位垫片：一次补长就把整条拍组网格挪到“击杀踩重拍”的位置。
+
+    当前 BGM（90bpm，4 拍一小节，重拍在素材第 0.6527s）与拍组（4 拍 = 一小节）
+    长度相同，所以这个垫片只需补一次、不到一小节；补完以后每段的击杀都在重拍上。
+    """
+
+    GRID = BeatGrid(bpm=90.0, beats=4, base_sec=2.8)
+    DOWNBEAT = 0.6527
+    KILL_OFFSET = 2.0
+
+    def _pad(self, head, landing):
+        from icon_detect.montage.beats import head_phase_pad
+
+        return head_phase_pad(
+            head,
+            landing_sec=landing,
+            grid=self.GRID,
+            kill_offset_sec=self.KILL_OFFSET,
+            downbeat_sec=self.DOWNBEAT,
+            beats_per_bar=4,
+        )
+
+    def test_0101_case(self):
+        """0101 实测：片头 31.933s、落地 11.167s -> 补 0.319s 秒级。"""
+        pad = self._pad(31.933, 11.167)
+        assert pad == pytest.approx(0.3193, abs=1e-3)
+
+    def test_aligned_head_gets_no_pad(self):
+        grid, downbeat, kill = self.GRID, self.DOWNBEAT, self.KILL_OFFSET
+        landing = 11.167
+        bar = 4 * grid.beat_sec
+        # 反解一个已经踩重拍的片头长度：再补就是补一整小节
+        head = ((landing / grid.speed + downbeat - kill / grid.speed) % bar) * grid.speed
+        assert self._pad(head, landing) == 0.0
+
+    def test_pad_is_less_than_one_bar(self):
+        bar_src = 4 * self.GRID.beat_sec * self.GRID.speed
+        for head in (0.0, 5.0, 31.933, 60.5):
+            assert 0.0 <= self._pad(head, 11.167) < bar_src + 1e-9
+
+    def test_makes_kill_land_on_downbeat(self):
+        """补完后 (片头+垫片+击杀偏移)/倍速 与 落地/倍速+重拍相位 同相位。"""
+        grid, bar = self.GRID, 4 * self.GRID.beat_sec
+        for head, landing in ((31.933, 11.167), (12.0, 3.4), (0.0, 0.0), (44.2, 7.9)):
+            pad = self._pad(head, landing)
+            kill_out = (head + pad + self.KILL_OFFSET) / grid.speed
+            beat_out = landing / grid.speed + self.DOWNBEAT
+            diff = (kill_out - beat_out) % bar
+            assert min(diff, bar - diff) < 1e-9
+
+    def test_grid_matches_bar(self):
+        from icon_detect.montage.beats import grid_matches_bar
+
+        assert grid_matches_bar(BeatGrid(bpm=90.0, beats=4, base_sec=2.8), 4)
+        # 拍组不是小节整数倍时，补一次只能让第一次击杀踩上
+        assert not grid_matches_bar(BeatGrid(bpm=90.0, beats=3, base_sec=2.8), 4)
+
+
+class TestHeadPadPieces:
+    """垫片源区间的取法：先贴正文第一段起点往前，不够再贴后面各段起点。"""
+
+    def test_takes_from_gap_before_first_point(self):
+        from icon_detect.montage.beats import head_pad_pieces
+
+        pieces = head_pad_pieces(
+            0.3, occupied=[(10.0, 12.0)], points=[10.0], right_bound=100.0
+        )
+        assert pieces == [pytest.approx((9.7, 10.0))]
+
+    def test_falls_over_to_next_gap(self):
+        from icon_detect.montage.beats import head_pad_pieces
+
+        # 第一段起点前只剩 0.1s 空档，第二个空档有 2s
+        pieces = head_pad_pieces(
+            0.5, occupied=[(0.0, 9.9), (12.0, 20.0)], points=[10.0, 22.0], right_bound=100.0
+        )
+        assert len(pieces) == 2
+        assert pieces[0] == pytest.approx((9.9, 10.0))
+        # 第二段取自第二个空档的末尾（紧贴下一个起点），播放上与它连续
+        assert pieces[1] == pytest.approx((21.6, 22.0))
+        for a, b in pieces:
+            assert b > a
+
+    def test_chains_without_overlap(self):
+        from icon_detect.montage.beats import head_pad_pieces
+
+        pieces = head_pad_pieces(
+            1.5,
+            occupied=[(0.0, 9.5), (11.0, 20.0)],
+            points=[10.0, 21.0],
+            right_bound=100.0,
+        )
+        total = sum(b - a for a, b in pieces)
+        assert total == pytest.approx(1.5)
+        spans = sorted(pieces)
+        for (a1, b1), (a2, b2) in zip(spans, spans[1:]):
+            assert b1 <= a2 + 1e-9
+
+    def test_never_takes_occupied_source(self):
+        from icon_detect.montage.beats import head_pad_pieces
+
+        occupied = [(0.0, 50.0), (52.0, 60.0), (63.0, 100.0)]
+        pieces = head_pad_pieces(4.0, occupied=occupied, points=[61.0], right_bound=120.0)
+        total = sum(b - a for a, b in pieces)
+        assert total == pytest.approx(4.0)
+        for a, b in pieces:
+            assert not any(a < e - 1e-9 and b > s + 1e-9 for s, e in occupied)
+
+    def test_shortfall_returns_what_it_can(self):
+        from icon_detect.montage.beats import head_pad_pieces
+
+        # 紧贴 99.6 之前只剩 0.1s，剩下最长的空闲区是 [99.6, 100.0] 的 0.4s
+        pieces = head_pad_pieces(10.0, occupied=[(0.0, 99.5)], points=[99.6], right_bound=100.0)
+        assert sum(b - a for a, b in pieces) == pytest.approx(0.5)
+
+
+class TestApplyHeadPhasePad:
+    """把垫片插进片头之后、正文第一段之前：正文分毫不动，BGM 入场点不变。"""
+
+    def _plan(self, *, head_sec: float = 10.0):
+        from icon_detect.montage.beats import grid_matches_bar  # noqa: F401
+        from icon_detect.montage.planner import ClipPlan
+
+        grid = BeatGrid(bpm=90.0, beats=4, base_sec=2.8)
+        head = [
+            LabeledTimeRange(60.0, 60.0 + head_sec, "missile"),
+        ]
+        body = [
+            LabeledTimeRange(100.0, 102.8, "knockdown"),
+            LabeledTimeRange(110.0, 112.8, "knockdown"),
+        ]
+        tail = LabeledTimeRange(200.0, 220.0, "tail")
+        return ClipPlan(
+            hit_frames=[],
+            kills_before_merge=[],
+            kills=[],
+            clips_before_overlap=[],
+            clips=head + body + [tail],
+            beat_grid=grid,
+            beat_stats=QuantizeStats(),
+            beat_speed=grid.speed,
+            beat_pad="borrow",
+            head_count=len(head),
+        )
+
+    def _apply(self, plan, *, landing=11.167):
+        from icon_detect.montage.planner import apply_head_phase_pad
+
+        return apply_head_phase_pad(
+            plan,
+            landing_sec=landing,
+            kill_offset_sec=2.0,
+            downbeat_sec=0.6527,
+            beats_per_bar=4,
+            video_duration=400.0,
+        )
+
+    def test_inserts_pad_right_after_head(self):
+        plan = self._plan()
+        out = self._apply(plan)
+        assert out.head_pad_sec > 0
+        assert out.clips[0] is plan.clips[0]  # 片头原样
+        assert out.clips[1].type == LEAD_TYPE  # 垫片紧跟片头
+        assert out.clips[2:] == plan.clips[1:]  # 正文与尾段原样、顺序不变
+
+    def test_body_and_head_lengths_unchanged(self):
+        plan = self._plan()
+        out = self._apply(plan)
+        assert [c.duration_sec for c in out.clips if c.type != LEAD_TYPE] == [
+            c.duration_sec for c in plan.clips
+        ]
+
+    def test_pad_source_does_not_overlap_any_clip(self):
+        plan = self._plan()
+        out = self._apply(plan)
+        for pad in out.clips[1 : 1 + len(out.clips) - plan.head_count - len(plan.clips) + 1]:
+            if pad.type != LEAD_TYPE:
+                continue
+            for c in plan.clips:
+                assert not (pad.start_sec < c.end_sec - 1e-9 and pad.end_sec > c.start_sec + 1e-9)
+
+    def test_kill_lands_on_downbeat_after_pad(self):
+        plan = self._plan()
+        out = self._apply(plan)
+        grid = plan.beat_grid
+        bar = 4 * grid.beat_sec
+        head_sec = sum(c.duration_sec for c in out.clips[: out.head_count + 1])
+        kill_out = (head_sec + 2.0) / grid.speed
+        beat_out = 11.167 / grid.speed + 0.6527
+        diff = (kill_out - beat_out) % bar
+        assert min(diff, bar - diff) < 1e-9
+
+    def test_no_head_leaves_plan_alone(self):
+        plan = self._plan()
+        nohead = plan.__class__(**{**plan.__dict__, "head_count": 0})
+        out = self._apply(nohead)
+        assert out.head_pad_sec == 0
+        assert out.clips == nohead.clips
+
+
+class TestGridBreaks:
+    """网格校验：正文里有单元没补成整数拍组时，从那里起整条节奏会漂。"""
+
+    GRID = BeatGrid(bpm=90.0, beats=4, base_sec=2.8)
+
+    def _p(self, start, end, type_="knockdown"):
+        return LabeledTimeRange(start, end, type_)
+
+    def test_clean_grid(self):
+        from icon_detect.montage.beats import grid_breaks
+
+        pieces = [self._p(0, 2.8), self._p(2.8, 5.6), self._p(5.6, 8.4)]
+        assert grid_breaks(pieces, self.GRID) == []
+
+    def test_unpadded_unit_reported(self):
+        """导弹连排不补（长度不是整数拍组）会让后面每一段都偏。"""
+        from icon_detect.montage.beats import grid_breaks
+
+        pieces = [self._p(0, 2.8), self._p(2.8, 5.7, "missile"), self._p(5.7, 8.5)]
+        breaks = grid_breaks(pieces, self.GRID)
+        assert breaks
+        assert breaks[0][0] == 2
+        assert breaks[0][1] == pytest.approx(0.1, abs=1e-6)
+
+    def test_lead_pieces_ignored(self):
+        """垫片与尾段的起点本就不在网格上，不算漂移。"""
+        from icon_detect.montage.beats import grid_breaks
+
+        pieces = [
+            self._p(0, 2.8),
+            self._p(50.0, 52.3, LEAD_TYPE),
+            self._p(2.8, 5.6),
+            self._p(90.0, 110.0, "tail"),
+        ]
+        assert grid_breaks(pieces, self.GRID) == []

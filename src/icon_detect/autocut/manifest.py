@@ -31,6 +31,7 @@ class ManifestInfo:
     missile_span: tuple[float, float] | None  # (start_sec, end_sec)，仅当首段为导弹
     missile_pad_after_sec: float | None = None  # 清单记录的导弹片段后延秒数（落地切镜搜索后缀）
     missile_ocr_end_sec: float | None = None  # 末次导弹 OCR 命中（落地切镜搜索锚点）
+    missile_landing_sec: float | None = None  # 落地切镜位置（第一阶段算好，免重扫）
     beat_speed: float | None = None  # 第一阶段按 BPM 推导出的精确倍速
     beat_bpm: float | None = None
     beat_beats: int | None = None
@@ -141,6 +142,19 @@ def load_manifest(video_path: Path, json_path: Path | None = None) -> ManifestIn
                 if missile_span[0] <= value <= missile_span[1]:
                     missile_ocr_end = value
 
+    # 落地切镜位置：第一阶段在源视频上按同一套"文字消失"判据算出来写进清单，
+    # 第二阶段直接采用（省一次逐帧 OCR，且与第一阶段补片头垫片用的是同一个值）。
+    # 只接受落在片头导弹片段区间内的值，越界说明清单被改坏过，退回自检。
+    landing: float | None = None
+    raw_landing = data.get("missile_landing_sec")
+    if raw_landing is not None and missile_span is not None:
+        try:
+            value = float(raw_landing)
+        except (TypeError, ValueError):
+            value = -1.0
+        if 0.0 <= value <= missile_span[1] + 1e-6:
+            landing = value
+
     # 落地切镜搜索后缀：save_clip_manifest 仅在 --missile 开启时写入。
     # 老清单没有该字段、或值非法/非正（会让搜索窗口塌成 1s 预滚）时一律留空，
     # 交给 plan_autocut 回退到显式参数 -> constants.MISSILE_PAD_AFTER。
@@ -197,6 +211,7 @@ def load_manifest(video_path: Path, json_path: Path | None = None) -> ManifestIn
         missile_span=missile_span,
         missile_pad_after_sec=pad_after,
         missile_ocr_end_sec=missile_ocr_end,
+        missile_landing_sec=landing,
         beat_speed=beat_speed,
         beat_bpm=beat_bpm,
         beat_beats=beat_beats,

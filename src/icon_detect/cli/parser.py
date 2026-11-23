@@ -164,7 +164,7 @@ def _add_clip_common_args(parser: argparse.ArgumentParser) -> None:
         default=DEFAULT_BPM,
         metavar="N",
         help=f"BGM 实际速度（拍/分），据此推导精确倍速并把片段补长到整拍组；"
-        f"默认 {DEFAULT_BPM:g}（127bpm 母带按 0.98 倍速播放）。传 0 关闭节拍量化",
+        f"默认 {DEFAULT_BPM:g}（data/bgm.wav 实测速度）。传 0 关闭节拍量化",
     )
     parser.add_argument(
         "--beats",

@@ -544,3 +544,140 @@ class TestMissileSuffixResolution:
         monkeypatch.setattr(pipeline, "detect_missile_landing", _landing)
         pipeline.plan_autocut(video, bgm=None, show_progress=False)
         assert seen["anchor"] == 12.5
+
+
+class TestLandingFromManifest:
+    """落地切镜位置由第一阶段算好写进清单，第二阶段直接采用、不再重扫。"""
+
+    def _manifest_json(self, path: Path, landing):
+        data = {
+            "missile_landing_sec": landing,
+            "segments": [
+                {"type": "missile", "output": {"start_sec": 0.0, "end_sec": 19.0}},
+                {"type": "tail", "output": {"start_sec": 89.1, "end_sec": 109.1}},
+            ],
+        }
+        p = path / "v.json"
+        p.write_text(json.dumps(data), encoding="utf-8")
+        return p
+
+    def test_read_back(self, tmp_json_dir: Path):
+        p = self._manifest_json(tmp_json_dir, 8.25)
+        info = load_manifest(tmp_json_dir / "v.mp4", p)
+        assert info.missile_landing_sec == pytest.approx(8.25)
+
+    def test_absent_is_none(self, tmp_json_dir: Path):
+        p = self._manifest_json(tmp_json_dir, None)
+        data = json.loads(p.read_text(encoding="utf-8"))
+        data.pop("missile_landing_sec")
+        p.write_text(json.dumps(data), encoding="utf-8")
+        assert load_manifest(tmp_json_dir / "v.mp4", p).missile_landing_sec is None
+
+    def test_out_of_range_ignored(self, tmp_json_dir: Path):
+        """越界的落地时刻说明清单被改坏过，退回第二阶段自检。"""
+        p = self._manifest_json(tmp_json_dir, 40.0)  # 片段区间是 [0, 19]
+        assert load_manifest(tmp_json_dir / "v.mp4", p).missile_landing_sec is None
+
+    def _plan(self, monkeypatch, tmp_json_dir: Path, *, landing):
+        from icon_detect.autocut import pipeline
+        from icon_detect.autocut.manifest import ManifestInfo, MediaInfo
+        from icon_detect.video.index import VideoPtsIndex
+
+        video = tmp_json_dir / "v.mp4"
+        video.write_bytes(b"stub")
+        monkeypatch.setattr(
+            pipeline, "probe_media_info",
+            lambda p: MediaInfo(
+                width=1920, height=1080, fps=60.0,
+                duration_sec=120.0, has_audio=False, sample_rate=0,
+            ),
+        )
+        monkeypatch.setattr(
+            pipeline, "load_manifest",
+            lambda v, j=None: ManifestInfo(
+                path=None, tail_start_sec=90.0, missile_span=(0.0, 19.0),
+                missile_pad_after_sec=4.0, missile_ocr_end_sec=12.5,
+                missile_landing_sec=landing,
+            ),
+        )
+        monkeypatch.setattr(
+            pipeline, "load_or_build_index",
+            lambda v: VideoPtsIndex(
+                frame_indices=tuple(range(7200)),
+                pts_sec=tuple(i / 60.0 for i in range(7200)),
+                duration_sec=120.0,
+            ),
+        )
+        monkeypatch.setattr(pipeline, "detect_countdown_cut", lambda *a, **k: None)
+        return pipeline, video
+
+    def test_still_scans_clip_even_with_manifest_estimate(self, monkeypatch, tmp_json_dir: Path):
+        """清单里的是第一阶段估计（只为定片头垫片），BGM 入场仍以成片重扫为准。"""
+        pipeline, video = self._plan(monkeypatch, tmp_json_dir, landing=8.25)
+        from icon_detect.autocut.landing import AlignResult
+
+        seen: dict = {}
+
+        def _landing(_video, *, start_frame, end_frame, fps, suffix_sec,
+                     anchor_sec=None, show_progress=True):
+            seen["called"] = True
+            return AlignResult(frame_idx=end_frame, t_sec=9.5, method="ocr-vanish")
+
+        monkeypatch.setattr(pipeline, "detect_missile_landing", _landing)
+        plan = pipeline.plan_autocut(video, bgm=None, show_progress=False)
+        assert seen.get("called") is True
+        assert plan.align_result.method == "ocr-vanish"
+        assert plan.align_sec_src == pytest.approx(9.5)
+
+    def test_scans_when_manifest_lacks_value(self, monkeypatch, tmp_json_dir: Path):
+        pipeline, video = self._plan(monkeypatch, tmp_json_dir, landing=None)
+        from icon_detect.autocut.landing import AlignResult
+
+        seen: dict = {}
+
+        def _landing(_video, *, start_frame, end_frame, fps, suffix_sec,
+                     anchor_sec=None, show_progress=True):
+            seen["called"] = True
+            return AlignResult(frame_idx=end_frame, t_sec=end_frame / fps, method="ocr-vanish")
+
+        monkeypatch.setattr(pipeline, "detect_missile_landing", _landing)
+        plan = pipeline.plan_autocut(video, bgm=None, show_progress=False)
+        assert seen.get("called") is True
+        assert plan.align_result.method == "ocr-vanish"
+
+
+class TestEstimateMissileLanding:
+    """第一阶段的落地估计只看播放序第一段：BGM 就是从它进场。"""
+
+    def _plan(self, pieces):
+        from types import SimpleNamespace
+        from icon_detect.montage.planner import LabeledTimeRange
+
+        clips = [LabeledTimeRange(a, b, t, ocr_end_sec=a2) for a, b, t, a2 in pieces]
+        return SimpleNamespace(clips=clips, head_count=len(clips))
+
+    def test_anchor_plus_one_frame(self):
+        from icon_detect.montage.exporter import _estimate_missile_landing
+
+        plan = self._plan([(500.0, 515.0, "missile", 511.13)])
+        assert _estimate_missile_landing(plan, source_fps=60.0) == pytest.approx(
+            11.13 + 1 / 60, abs=1e-9
+        )
+
+    def test_ignores_later_missiles(self):
+        """片头第一段没有锚点时不能拿正文里那枚的落地当入场点。"""
+        from icon_detect.montage.exporter import _estimate_missile_landing
+
+        plan = self._plan(
+            [
+                (500.0, 515.0, "missile", None),
+                (20.0, 35.0, "missile", 28.0),
+            ]
+        )
+        assert _estimate_missile_landing(plan, source_fps=60.0) is None
+
+    def test_head_not_starting_with_missile(self):
+        from icon_detect.montage.exporter import _estimate_missile_landing
+
+        plan = self._plan([(20.0, 22.8, "knockdown", None)])
+        assert _estimate_missile_landing(plan, source_fps=60.0) is None
