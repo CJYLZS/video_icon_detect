@@ -581,6 +581,10 @@ def apply_head_phase_pad(
     起点、最后用最长空闲区"的优先序取（`montage.beats.head_pad_pieces`），取不到
     足够秒数时如实返回（`head_pad_sec` < 需要的量，拍子只能部分纠正）。
 
+    片头可以没有导弹（`head_count == 0`，那一期没打导弹）：这时 BGM 从片头 0s 进场，
+    `landing_sec` 传 0.0，垫片插在**整条集锦最前面**，网格原点就是 0。不补的话
+    击杀恒定偏一小节——`kill_offset/speed` 落在 1.25s 处，不在任何拍上。
+
     `anchor` = 片头里与正文第一段连续的那一串内容的起点。量化给导弹补的垫片通常
     紧贴正文第一段起点，所以片头末尾是一串连续画面；垫片插在**这一串之前**——它的
     源区间正好结束在 `anchor`，播放上接着这一串往下看，接缝不跳。**不要把垫片插到
@@ -589,11 +593,11 @@ def apply_head_phase_pad(
     插点不会越过片头最后一份导弹副本（`head_count` 之前那段一定是副本），
     否则清单首段不再是导弹，落地锚点就废了。
 
-    `landing_sec` 是落地切镜在拍组轴（变速前）上的位置，由第一阶段按"末次导弹 OCR
-    命中 + 1 帧"估计，同值写进清单供第二阶段比对。
+    `landing_sec` 是落地切镜在拍组轴（变速前）上的位置，由第一阶段在片头那段的编码
+    副本上扫出来（与第二阶段同一个判据），同值写进清单供第二阶段比对。
     """
     grid = plan.beat_grid
-    if grid is None or plan.head_count <= 0 or plan.head_count > len(plan.clips):
+    if grid is None or plan.head_count < 0 or plan.head_count > len(plan.clips):
         return replace(plan, align_sec=landing_sec if grid is not None else None)
     body = plan.clips[plan.head_count :]
     if not body:

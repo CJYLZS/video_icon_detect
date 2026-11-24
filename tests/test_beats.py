@@ -775,12 +775,27 @@ class TestApplyHeadPhasePad:
         assert out.clips[1].type == LEAD_TYPE
         assert self._kill_phase_gap(out, contiguous) < 1e-9
 
-    def test_no_head_leaves_plan_alone(self):
+    def test_unknown_landing_leaves_plan_alone(self):
+        """落地时刻未知（导弹文字一直挂到片段末尾、没量到切镜）时不补垫片。"""
         plan = self._plan()
         nohead = plan.__class__(**{**plan.__dict__, "head_count": 0})
-        out = self._apply(nohead)
+        out = self._apply(nohead, landing=None)
         assert out.head_pad_sec == 0
         assert out.clips == nohead.clips
+
+    def test_no_head_pads_from_zero(self):
+        """没有导弹的期：BGM 从片头 0s 进，垫片补在最前面，击杀照样踩重拍。"""
+        plan = self._plan()
+        nohead = plan.__class__(**{**plan.__dict__, "head_count": 0})
+        out = self._apply(nohead, landing=0.0)
+        assert out.head_pad_sec > 0
+        assert out.clips[0].type == LEAD_TYPE  # 垫片在最前
+        assert out.clips[1:] == nohead.clips  # 正文原样
+        grid = plan.beat_grid
+        bar = 4 * grid.beat_sec
+        kill_out = (out.clips[0].duration_sec + 2.0) / grid.speed
+        diff = (kill_out - 0.6527) % bar
+        assert min(diff, bar - diff) < 1e-9
 
 
 class TestGridBreaks:

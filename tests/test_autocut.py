@@ -646,6 +646,22 @@ class TestLandingFromManifest:
         assert plan.align_result.method == "ocr-vanish"
 
 
+class TestProbeFrameRate:
+    """探测副本的帧率必须取整数：切片是 `-r round(fps)`，扫描要和它一致。"""
+
+    def test_rounds_source_rate(self):
+        from icon_detect.montage.exporter import _probe_frame_rate
+
+        assert _probe_frame_rate(59.8038) == 60.0
+        assert _probe_frame_rate(60.0) == 60.0
+        assert _probe_frame_rate(29.97) == 30.0
+
+    def test_never_zero(self):
+        from icon_detect.montage.exporter import _probe_frame_rate
+
+        assert _probe_frame_rate(0.2) == 1.0
+
+
 class TestEstimateMissileLanding:
     """第一阶段的落地估计只看播放序第一段：BGM 就是从它进场。"""
 

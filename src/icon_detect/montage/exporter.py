@@ -215,17 +215,12 @@ def export_highlight_video(
 
 
 def _estimate_missile_landing(plan: ClipPlan, *, source_fps: float) -> float | None:
-    """估落地切镜在拍组轴（变速前）上的位置：末次导弹 OCR 命中 + 1 帧。
+    """兜底估落地切镜在拍组轴（变速前）上的位置：末次导弹 OCR 命中 + 1 帧。
 
-    落地切镜 = "后自动引爆"文字消失的第一帧，所以它紧跟在末次命中之后；检测阶段
-    已经把每帧的命中结果算出来了（导弹片段的 `ocr_end_sec`），这里直接取用，
-    不再重扫一遍。
-
-    **不要在源视频上重扫**：源片段长，`FrameSource` 在长片上的定位与成片不一致，
-    实测 0101 同一段素材在源上扫出 10.48s、在成片上扫出 11.19s，而用 ffmpeg 抽帧
-    核对视觉真值落在成片那一侧（525.30s 有文字、525.70s 已切镜）。第二阶段本来
-    就在成片上重扫同一个判据，那里才是权威值；这里只需要够用来定片头垫片——差
-    一帧是拍组的 0.4%，听不出来。
+    只在该段编码副本扫不出来时用（见 `_scan_head_landing`）：它拿的是检测阶段
+    ROI 窄带管道的命中原点，和成片上的整帧 OCR 不是同一条像素路径，末次命中
+    可能多算 5 帧（0103 实测 ROI 侧 743 帧、成片整帧侧 738 帧），对应拍组上 83ms
+    的相位差。
 
     返回 None 表示片头没有可用的导弹锚点（没有导弹片段 / 老清单），此时不补垫片。
     """
@@ -238,6 +233,57 @@ def _estimate_missile_landing(plan: ClipPlan, *, source_fps: float) -> float | N
     if first.type != "missile" or anchor is None:
         return None
     return max(0.0, (anchor - first.start_sec) + 1.0 / source_fps)
+
+
+def _probe_frame_rate(source_fps: float) -> float:
+    """探测副本的整数帧率：`_extract_segment` 用 `-r round(source_fps)` 出片。
+
+    源的实际平均帧率常是个零头（0103 实测 59.8038），切片按 round 出来是 60fps，
+    扫描必须用同一个整数帧率：拿 59.8038 当扫描帧率会把第 739 帧算成 12.357s，
+    而成片（60fps）里它是 12.317s，40ms 的相位差白修。
+    """
+    return float(max(1, int(round(source_fps))))
+
+
+def _scan_head_landing(
+    video: Path,
+    clip: LabeledTimeRange,
+    *,
+    source_fps: float,
+    use_cuda: bool,
+    suffix_sec: float,
+) -> float | None:
+    """把片头那一段按导出的同一套参数切一份，在它上面扫落地切镜。
+
+    第二阶段就是在成片上扫"后自动引爆"文字消失（`landing.detect_missile_landing`）；
+    第一阶段直接在**编码后的像素**上用同一个函数量一遍，两边读数才一致——拿源视频
+    重扫不行，源是长片，`FrameSource` 的定位与成片差 60 帧量级（0101 实测源上
+    10.48s、成片上 11.19s）。
+
+    切出来的这一份和正式导出时 `part_000.mp4` 是同一个 ffmpeg 命令、同一段源区间，
+    像素一致，所以量出来的值可以当权威值直接用来定片头垫片。量不到（文字一直挂到
+    片段末尾、没有切镜）返回 None，由调用方退回 `_estimate_missile_landing`。
+    """
+    from ..autocut.landing import detect_missile_landing
+
+    tmp_dir = _make_export_tmp(Path("head_probe.mp4"))
+    try:
+        probe = tmp_dir / "head.mp4"
+        _extract_segment(video, probe, clip, source_fps=source_fps, use_cuda=use_cuda)
+        frame_rate = _probe_frame_rate(source_fps)
+        frames = max(1, int(round(clip.duration_sec * frame_rate)))
+        result = detect_missile_landing(
+            probe,
+            start_frame=0,
+            end_frame=frames - 1,
+            fps=frame_rate,
+            suffix_sec=suffix_sec,
+            anchor_sec=getattr(clip, "ocr_end_sec", None),
+            show_progress=False,
+        )
+        return result.t_sec if result.method == "ocr-vanish" else None
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def run_clip(
@@ -308,10 +354,25 @@ def run_clip(
 
     # ---- 片头相位垫片：让击杀踩 BGM 重拍 ----
     # 落地切镜是 BGM 的入场点，也就是重拍网格的原点；片头（导弹副本）比一个拍组
-    # 多出多少，整条网格就偏多少。这里先估出落地时刻，再决定片头要补多长——
+    # 多出多少，整条网格就偏多少。这里先量出落地时刻，再决定片头要补多长——
     # 片头之后那段垫片是该期唯一会变长的内容，正文各段分毫不动。
-    if plan.beat_grid is not None and enable_missile and plan.head_count > 0:
-        landing = _estimate_missile_landing(plan, source_fps=config.fps)
+    if plan.beat_grid is not None:
+        landing: float | None
+        if enable_missile and plan.head_count > 0:
+            # 在片头那段的编码副本上量（与第二阶段同一判据、同一像素）；量不到
+            # （文字挂到片段末尾、没有切镜）才退回 ROI 管道的命中原点。
+            landing = _scan_head_landing(
+                config.video,
+                plan.clips[0],
+                source_fps=output_fps,
+                use_cuda=use_cuda,
+                suffix_sec=missile_pad_after,
+            )
+            if landing is None:
+                landing = _estimate_missile_landing(plan, source_fps=config.fps)
+        else:
+            # 没有导弹：BGM 从片头 0s 进场，网格原点就是 0，垫片补在最前面。
+            landing = 0.0
         if landing is not None:
             plan = apply_head_phase_pad(
                 plan,
@@ -363,14 +424,15 @@ def run_clip(
                     "后续击杀不再踩重拍，检查导弹连排/补不齐"
                 )
         if plan.align_sec is not None:
+            where = "落地切镜" if plan.head_count > 0 else "无导弹，BGM 从片头 0s 进场"
             if plan.head_pad_sec > 0:
                 print(
-                    f"      重拍对齐: 落地切镜 {plan.align_sec:.3f}s，片头补 {plan.head_pad_sec:.3f}s "
+                    f"      重拍对齐: {where} {plan.align_sec:.3f}s，片头补 {plan.head_pad_sec:.3f}s "
                     f"-> 击杀落在 BGM 重拍（{BGM_BEATS_PER_BAR} 拍/小节，重拍相位 {BGM_DOWNBEAT_SEC:.4f}s）"
                 )
             else:
                 print(
-                    f"      重拍对齐: 落地切镜 {plan.align_sec:.3f}s，片头无需补长（击杀已经踩重拍）"
+                    f"      重拍对齐: {where} {plan.align_sec:.3f}s，片头无需补长（击杀已经踩重拍）"
                 )
         if plan.clip_merged_count:
             print(f"      （集锦区间重叠合并了 {plan.clip_merged_count} 段）")
@@ -395,7 +457,7 @@ def run_clip(
         missile_pad_after=missile_pad_after if enable_missile else None,
         beat_grid=plan.beat_grid,
         beat_pad=plan.beat_pad,
-        missile_landing_sec=plan.align_sec,
+        missile_landing_sec=plan.align_sec if plan.head_count > 0 else None,
         head_pad_sec=plan.head_pad_sec if plan.beat_grid is not None else None,
     )
     if show_progress:

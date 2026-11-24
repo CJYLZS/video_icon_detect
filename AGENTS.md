@@ -97,11 +97,11 @@ video_icon_detect/
 │   │   ├── supplement_stats.py      # 补报表：现行格式分位/形态变量/周度/类型补列/动作归类/题材族/互动
 │   │   └── analyze_stats.py         # 分期/成熟度/闸门/档位/题材族报表（快照与基准日参数化）
 │   ├── bgm_loop.py                  # 换曲子时把 BGM 拼长（尾部补静音凑满小节 + 响度对齐）
-│   └── titles/                      # 标题出句与建库（Python，手动触发）
-│       ├── gen_titles.py            # 每日出句：prompt_all.md 五种各一次（`--ban` 填禁用词行，`--review` 才加初筛；不分配、不写标题）
-│       ├── gen_library.py           # 建库出句：单个类型 3 轮 × 5 条，同会话串行；只出候选、不写库
+│   └── titles/                      # 标题库扩库（Python，手动触发）
+│       ├── gen_titles.py            # 五型扩库出句：prompt_all.md 五种各一次（`--ban` 填禁用词行，`--review` 才加初筛；产物只进库）
+│       ├── gen_library.py           # 单类型扩库出句：单个类型 3 轮 × 5 条，同会话串行；只出候选、不写库
 │       ├── add_titles.py            # 审核通过后把短句追加进 基础标题库.md（归一化去重、拒绝超长）
-│       ├── prompt_all.md            # 每日出句的提示词库（按 `# 类型名` 分段）
+│       ├── prompt_all.md            # 五型扩库提示词库（按 `# 类型名` 分段）
 │       └── prompt_lib.md            # 建库提示词库（按 `# T01 类型名` 分段，一次一种）
 ├── docs/                            # 说明与标题资料（索引见 docs/README.md）
 │   ├── publishing.md                # 封面生成 + 投稿流水线
@@ -146,7 +146,7 @@ Behavior (spec: `auto-cut.md`):
 1. Splits video at the JSON `tail` segment start (fallback: last 20s). Front part plays at `--speed`, tail at original speed.
    - **Speed is normally derived, not passed.** When the manifest carries a `beat` block (written by stage 1 from `--bpm`), `plan_autocut` uses `beat.speed` and ignores the default; `speed=None` in the signature means "prefer the manifest". Resolution order: explicit `--speed` → `manifest.beat.speed` → `DEFAULT_SPEED` (1.45, kept only for old manifests without a `beat` block). See `## 节拍量化` below for why.
 2. OCR-scans the tail for the "返回大厅(N秒)" countdown button; the first frame showing `--cut-value` (113) and everything after it are cut. Countdown start value varies per video (~111–120), so the target is matched by value, not by position. Confirmation = **3 consecutive frames** reading `<= target` (`STABLE_RUN`), searched forward up to `REFINE_HORIZON_SEC` (15s) from the coarse hit — coarse hits can be fade-in misreads (real case: "120秒" fade-in read as "1"/"20"), and the true 113 may appear seconds later. **Never fall back to the coarse-hit frame when no stable run is found** — falling back cuts six seconds early at 120 (measured on 0901/0911/0916/1002/1013/1025). Audit note: trim end is exclusive, so a correct cut's LAST visible frame shows the previous second's value (usually 114, sometimes tail of 115 in a 1.5s window) — values 115–120 or fragments like "20" at the end mean an early cut.
-3. BGM (`data/bgm.wav`, replace with `--bgm none`) aligns to frame 0, or to the missile-landing camera cut when segments[0] is a missile segment. 入场点在本阶段扫描成片得出（清单里的 `missile_landing_sec` 是第一阶段"末次 OCR 命中 + 1 帧"的估计，只为定片头垫片；两者差 >0.2s 会打日志，以成片为准）。 **落地切镜 == "后自动引爆"文字消失的第一帧**（`landing.py`，`method="ocr-vanish"`）：导弹飞行时顶部一直挂着绿色倒计时，落地切到第三人称时这行字消失，所以这是因果同源的信号，不是代理特征。扫描窗口 = `[锚点 - LOOKBACK_SEC(1.5s), 锚点 + pad_after]`，锚点 = 清单里的末次 OCR 命中（`missile_ocr_end_sec`）；判据 = **连续 `OCR_ABSENT_CONFIRM`(8) 帧无文字**，取该连续段的第一帧（OCR 漏检真实存在，1204 实测 `T.T.TTTT...T.....` 有孤立漏检；**段内连续漏检最长 5 帧**——1113/1119/1125/1129 实测，判据取 3 会在这类漏检处提前 4~61 帧触发，BGM 早进 0.07~0.68s，取 8 全部吃掉）。窗口内根本没见到文字时放宽到整个导弹片段重扫一次；见过文字但一直到末尾都还在（真没切镜）则回退到窗口末尾（`method="suffix-end"`）。
+3. BGM (`data/bgm.wav`, replace with `--bgm none`) aligns to frame 0, or to the missile-landing camera cut when segments[0] is a missile segment. 入场点在本阶段扫描成片得出（清单里的 `missile_landing_sec` 是第一阶段的读数：在片头那段的编码副本上按同一判据量出来的落地，只为定片头垫片；本阶段在整条成片上再量一次，两者差 >0.2s 会打日志，以成片为准）。 **落地切镜 == "后自动引爆"文字消失的第一帧**（`landing.py`，`method="ocr-vanish"`）：导弹飞行时顶部一直挂着绿色倒计时，落地切到第三人称时这行字消失，所以这是因果同源的信号，不是代理特征。扫描窗口 = `[锚点 - LOOKBACK_SEC(1.5s), 锚点 + pad_after]`，锚点 = 清单里的末次 OCR 命中（`missile_ocr_end_sec`）；判据 = **连续 `OCR_ABSENT_CONFIRM`(8) 帧无文字**，取该连续段的第一帧（OCR 漏检真实存在，1204 实测 `T.T.TTTT...T.....` 有孤立漏检；**段内连续漏检最长 5 帧**——1113/1119/1125/1129 实测，判据取 3 会在这类漏检处提前 4~61 帧触发，BGM 早进 0.07~0.68s，取 8 全部吃掉）。窗口内根本没见到文字时放宽到整个导弹片段重扫一次；见过文字但一直到末尾都还在（真没切镜）则回退到窗口末尾（`method="suffix-end"`）。
    - **不要退回暗角比 + 帧差那一套**（“四角/中心亮度比”判瞄准镜视图 + 连续 3 帧退出 + 帧差峰值精化），两个致命问题：①**落地后还会连续切好几次镜**（1203 输出里 7.5/9.7/11.6/12.3s 各一次，1204 五次），从后往前或按“任意一次低→高跳变”去找，先撞上的一定是后面那几次，BGM 会迟到约 3.9s；②阈值型状态机在光照/烟雾下会漂，需要 PERSIST/预滚一堆补丁。
    - 实测（成片轴 → 输出轴，对比最终成片里暗角消失的真实位置）：1202 11.050s→7.610s（真值 7.700）、1203 10.900s→7.507s（真值 7.500）、1204 11.584s→7.978s（真值 8.100）、1201 11.184s→7.702s、1205 10.884s→7.495s。
    - **窗口不能锚在片段末尾**：节拍量化会改片段长度（默认在段后插一段"下一击的铺垫"垫片、必要时并入后一段；末段还会把尾段起点后移），窗口跟着末尾走就会把真正的切镜推出窗口（1202 真实切镜在段内 4.9s；按全尾补算，窗口起点会被推到 11.8s）。锚点用末次 OCR 命中才与量化解耦。
@@ -182,7 +182,7 @@ python main.py clip-batch --input-dir data/test/input --output-dir data/test/out
 - **缓存默认开启**：第一阶段成片+清单同时存在才跳过检测导出（只 mp4 无 json 视为不完整，会重跑）。`--force` 忽略全部缓存强制重做。候选扫描独立缓存，源文件或配置变化后自动重扫；旧结果完成替换时归档。
 - **第二阶段缓存看渲染配方标记，不只看文件存在**（`montage/layout.py`）：成片渲染时把 `autocut-v<N>;speed=..;[bpm=..;beats=..;base=..;]cut=..;fade=..` 写进 mp4 的 `comment` metadata（`-metadata comment=`），`autocut_cached` 用 ffprobe 读回比对，不一致就自动重做。
   - `AUTOCUT_RECIPE_VERSION` 是手工维护的常量：**滤镜语义或片段长度规则每次实质变更都要 +1**，否则旧成片会被误判为可复用。当前 v10；v1~v9 的成片一律判为过期。
-  - v10 的实质变更：第一阶段补「片头相位垫片」让击杀踩 BGM 重拍，且清单里新增 `missile_landing_sec`（第一阶段按末次 OCR 命中 + 1 帧估的落地时刻，只用于定片头垫片；BGM 入场仍在成片上重扫）。
+  - v10 的实质变更：第一阶段补「片头相位垫片」让击杀踩 BGM 重拍，且清单里新增 `missile_landing_sec`（第一阶段在片头编码副本上量的落地时刻，用于定片头垫片；BGM 入场仍在成片上重扫）。
   - 参数部分覆盖 `--speed`/`--cut-value`/`--fade-sec` 变更；**有 `beat` 段时还要覆盖 `bpm`/`beats`/`base`**——三者决定第一阶段量化出的片段长度，speed 只是它们的推导结果，只比 speed 无法区分"换了 BPM 但倍速碰巧相同"。补长策略只认清单里的 `beat.pad`（`pad=…`），写入侧 `AutoCutPlan.recipe` 与比对侧 `handlers._stage_recipe` 必须同源；清单没有这个字段（v7 之前的清单）就两边都不写，**不要拿本次命令行的默认值顶上**——旧垫片内容会被标成新策略，缓存从此一直命中。`--beat-pad` 要生效必须先重跑第一阶段（`--force`）让清单写下新的 `pad`。
   - 主流程侧走 `handlers._stage_recipe(vo)`：倍速按该视频的清单算（无节拍信息回退 `DEFAULT_SPEED`），cut_value/fade_sec 用 `inspect` 取 `plan_autocut` 的签名默认值，**不要在别处硬编码**（改了默认值而比对仍用旧值 = 静默失配）。
   - 无标记的历史成片 `read_recipe_tag` 返回 `None`，一律视为过期。
@@ -231,8 +231,12 @@ speed         = base_sec / quantum = base_sec * bpm / (beats * 60)
   - **正文里的导弹片段靠量化自己回正，不靠片头垫片**：导弹段不补（自然长度），它的零头由紧跟其后的那段 `lead` 尾补吃掉，于是**下一个单元的起点仍落在拍组网格上**——1201–1231 与 0101 共 31 份清单实测，非垫片正文段起点脱离网格 0 处。片头垫片只负责把整条网格平移一次相位。
   - **两种会让网格从中间断开的情况**（片头垫片修不了，只能报警）：导弹接导弹整段不补（`missile_run_unpadded`）、某段补不齐（`unfilled`）。`run_clip` 用 `beats.grid_breaks` 逐段核对起点相位，出现漂移会打印「有 N 处片段起点脱离拍组网格」并把前几处点名——看到就得查那一期。
   - **导弹落地那一下不踩重拍**：只有击倒击杀按 `pad_before` 的固定偏移踩重拍；导弹段保持自然长度，它的落地切镜落在小节里的哪个位置不受控。
-  - 落地切镜在第一阶段按**末次导弹 OCR 命中 + 1 帧**估（`exporter._estimate_missile_landing`，检测阶段本来就有每帧命中结果，不重扫），值写进清单 `missile_landing_sec`（成片时间轴），只用来定垫片长度。**BGM 入场点仍由第二阶段在成片上重扫"文字消失"决定**（权威值），两者差 >0.2s 时第二阶段打日志提示第一阶段估歪了。
-  - **不要在源视频上重扫落地切镜**：源片段长，`FrameSource` 在长片上的定位与成片不一致。0101 实测同一段素材——源上扫出 10.48s、成片上扫出 11.19s，而 ffmpeg 抽帧核对视觉真值是"525.30s 还有文字、525.70s 已切镜"，即落在成片那一侧；用源上那个值会让 BGM 早进 0.68s。
+  - 落地切镜在**第一阶段**量：把片头那段按导出的同一套参数切成一份编码副本，在上面跑第二阶段那个函数（`exporter._scan_head_landing` → `landing.detect_missile_landing`，判据同样是"连续 8 帧无文字的第一帧"）。量不到（文字挂到片段末尾、没切镜）才退回解析值"末次导弹 OCR 命中 + 1 帧"（`exporter._estimate_missile_landing`）。值写进清单 `missile_landing_sec`（成片时间轴），既用来定垫片长度，也供第二阶段比对。
+    - **必须在编码副本上量**：检测阶段的 ROI 窄带管道和成片上的整帧 OCR 不是同一条像素路径，末次命中会多算 5 帧（0103 实测 ROI 侧 743 帧、成片侧 738 帧），落到拍组上是 83ms 相位差。0103 改量副本后击杀偏差 79ms → 16ms。
+    - **扫描帧率取整数**（`_probe_frame_rate` = `round(source_fps)`，切片就是 `-r round(source_fps)`）：源的实际平均帧率常是个零头（0103 实测 59.8038），拿它当扫描帧率会把第 739 帧算成 12.357s，而 60fps 成片里是 12.317s——又是 40ms 相位差。
+    - 第二阶段仍在成片上重扫"文字消失"当权威值；两边同一条判据、同一段编码像素，读数差 ≤1 帧，`missile_landing_sec` 与实测差 >0.2s 的告警基本不再出现。
+  - **没有导弹的期也补垫片**（`ClipPlan.head_count == 0`）：BGM 从片头 0s 进场，`landing_sec` 传 0，垫片插在整条集锦最前面，网格原点就是 0。不补的话击杀恒定位在 `kill_offset/speed`（1.905s）处，一小节里踩不到任何一拍——0106/0109/0110/0111/0120/0125 实测偏 1252ms。
+  - **不要在源视频上重扫落地切镜**：源片段长，`FrameSource` 在长片上的定位与成片不一致——0103 实测成片第 730 帧对应源帧 25477，而按清单 `start_frame` 推应该是 25537（差 60 帧），扫出来的就是"文字早没了"的错帧。0101 同理：源上扫出 10.48s、成片上扫出 11.19s，而 ffmpeg 抽帧核对视觉真值是"525.30s 还有文字、525.70s 已切镜"，落在成片那一侧；用源上那个值会让 BGM 早进 0.68s。第一阶段量落地时切的是**片头那一段**的编码副本（17s 左右、cfr），不是整条源。
 - **量化必须发生在第一阶段**（`build_clip_plan`，`trim_ranges_overlapping_tail` 之后、`append_video_tail` 之前）。第二阶段拿到的是拼好的成片，段间紧邻、没有源画面可取，补长只能在源视频上重新取帧。
 - **默认借"下一段开头之前的那一截"（`--beat-pad borrow`）**：某段差 `need` 秒时，从**下一段起点之前**取出 `[下一段起点-need, 下一段起点]`，作为一段垫片接在**本段之后**播放。本段自身起止都不动（击杀位置不变），借来的那截紧贴下一段——播放上是连续的，于是补出来的时长变成**下一击的走位/开镜**，而不是击杀之后盯着空镜。
   - 空档（本段末尾 → 下一段起点）不足 `need` 时借不到（再往前会撞上本段自己的画面）-> **并入下一段**重新量化，再和再下一段做同样的事（可以连锁），这就是"合并两个片段成一个、继续往下算"；
@@ -257,7 +261,7 @@ speed         = base_sec / quantum = base_sec * bpm / (beats * 60)
 - 量化结果写进清单的 `beat` 段（`bpm`/`beats`/`base_sec`/`quantum_sec`/`speed` + `pad` 策略留痕），第二阶段据此取倍速，所以整条链路只需要一个全局倍速，不必逐段变速。
 - 真实数据（`2026.11` 里唯一未量化过的 1101–1107，282 个正文片段；`python output/tmp/beats_probe/validate_manifests.py --natural` 离线复算，不跑检测）：天然对齐 230；需要补长 43 段（补量中位 1.4s、p90 2.1s、最大 2.5s），其中**借下一段开头 41 段 / 末段往右补 2 段**，合并 9 次，补不齐 0；补长合计 47.70s；违规（未对齐/重叠/越界）0；最长单元 22.40s（那本身就是一段 20.9s 的导弹素材，8 拍组）。`tail` 策略与借补的段数、合并数相同——两种写法吃的是同一段空档，区别只在取紧贴本段结尾那一截、还是紧贴下一段起点那一截（前者是击杀后的空镜，后者是下一击的铺垫）。
 - **离线验证优先**：这套算法只依赖清单里的源区间，改方向/阈值时用上面那个脚本即可，不需要重新检测、解码视频（一次真实检测约 1.5 分钟/期，纯属浪费）。
-- 回归测试：`tests/test_beats.py`（合成用例：`TestBorrowPolicy`（含"下一段是导弹退回尾补""导弹前空档不够仍合并""导弹接导弹两样都不补"）/ `TestTailPolicy` / `TestInvariants` / `TestQuantizeIsolated`（含 `next_type` 是导弹时原样返回不补长））+ `tests/test_beats_realdata.py`（直接读 11 月清单：单元对齐/不重叠/边界/总量不回缩/起点不动/垫片贴住下一段起点，素材盘不在时跳过）+ `TestTailBeatInteraction`（尾段与节拍交互的端到端行为，含"中段借补 + 垫片单独成段"）+ `TestHeadPhasePad`（垫片只补不到一小节、补完击杀与重拍同相位、已对齐时补 0）/ `TestHeadPadPieces`（先贴正文第一段起点往前、不够贴后面各段、多段不重叠、凑不够如实少补）/ `TestApplyHeadPhasePad`（垫片插在片头那串连续画面之前、正文与片头长度不变、击杀踩重拍、插点不越过导弹副本）。
+- 回归测试：`tests/test_beats.py`（合成用例：`TestBorrowPolicy`（含"下一段是导弹退回尾补""导弹前空档不够仍合并""导弹接导弹两样都不补"）/ `TestTailPolicy` / `TestInvariants` / `TestQuantizeIsolated`（含 `next_type` 是导弹时原样返回不补长））+ `tests/test_beats_realdata.py`（直接读 11 月清单：单元对齐/不重叠/边界/总量不回缩/起点不动/垫片贴住下一段起点，素材盘不在时跳过）+ `TestTailBeatInteraction`（尾段与节拍交互的端到端行为，含"中段借补 + 垫片单独成段"）+ `TestHeadPhasePad`（垫片只补不到一小节、补完击杀与重拍同相位、已对齐时补 0）/ `TestHeadPadPieces`（先贴正文第一段起点往前、不够贴后面各段、多段不重叠、凑不够如实少补）/ `TestApplyHeadPhasePad`（垫片插在片头那串连续画面之前、正文与片头长度不变、击杀踩重拍、插点不越过导弹副本、无导弹时补在最前面、落地未知时不补）。
 
 ## 封面选取（手动触发）
 
@@ -272,12 +276,12 @@ speed         = base_sec / quantum = base_sec * bpm / (beats * 60)
 
 技能 `.dsh/skills/bilibili-title-cover/SKILL.md`（工作区技能，会话技能目录里名为 `bilibili-title-cover`）是标题规则的事实来源：创作原则、提示词库、14 天查重、编号格式都在技能正文里，**改规则改技能，不要在这里复制一份**。
 
-- 资料在 `docs/titles/`（`标题类型库.md` / `基础标题库.md` / `反向标题库.md` / `历史标题.md`）与 `docs/analytics/播放量分析.md`；索引见 `docs/README.md`。
+- 资料在 `docs/titles/`（`标题类型库.md` / `基础标题库.md` / `基础标题库-已打分.md` / `扩展标题库.md` / `反向标题库.md` / `历史标题.md` / `标题打分标准.md`）与 `docs/analytics/播放量分析.md`；索引见 `docs/README.md`。
 - 定稿 `标题.txt` 在**工作区之外**的 `F:\video_edit\final_backup\<年.月>\<MMDD>\`，只读不复制。查重必须遍历该根目录所有日期目录的 `标题.txt`，不能只读 `历史标题.md`。
-- **标题设计不读视频素材。** 不看视频、不抽帧、不看 `封面.jpg`、不读 `<MMDD>.json`、不量成片时长；击杀数、导弹发数、地图、胜负、时长都不进短句，也不据此选写作方向。该目录里参与标题的只有 `标题.txt`；`战局统计.txt` 仅用于写 `N杀！` 前缀时取「淘汰」数。
-- 出句工具只做一件事：`python scripts/titles/gen_titles.py` 把 `scripts/titles/prompt_all.md` 的五种类型在**同一会话里串行**发 5 次给 `gemini-4-carbon`（每次 5 条，第 2 条起自动带「再帮我设计…」与「不要和之前设计的标题重复」）。每型条数只由正文的「设计 5 个」决定，工具只追加一行输出格式（一行一条、不要编号/解释/引号），**不补条数行、也没有命令行开关**；改条数就是改正文，五个类型一起改。`--ban "词1  词2"`（两个空格分隔）填进每型末尾那行禁用词，不给就整行不发。**默认不做模型审查**：候选原样摆到会话里由用户挑，`--review` 才加一步 `deepseek-v4.1-flash` 初筛，且只作参考。模型固定；候选报告在 `.dsh/tmp/titles/`；接口 key 从环境变量 `AMR_API_KEY` 或仓库根目录 `.env` 读。查重、分配到哪一期、写 `标题.txt` 都在会话里做，工具不碰定稿目录。调用会收费，没有用户批准不跑真接口（`--dry-run` 只打印请求）。
+- **每期标题按封面从库挑，没有封面就不定题。** 选题依据只有同级 `封面.jpg`；句子只从 `docs/titles/基础标题库.md` 取，不临场造句、不改写、不把两句拼成一句。该目录里参与标题的是 `封面.jpg`、`标题.txt` 与（仅取「淘汰」数的）`战局统计.txt`；视频、抽帧、`<MMDD>.json`、`cover_candidates/`、`封面_chatgpt*.png`、播放量报表都不读。击杀数、导弹发数、地图、胜负不进短句；成片时长可以进短句，只读 `<MMDD>_bgm.mp4` 的 `format=duration`。
+- **库的句子由模型出，不依赖任何素材。** 两个通道都只发提示词正文：`python scripts/titles/gen_library.py --type T01` 按 `scripts/titles/prompt_lib.md` 的单类型在**同一会话串行**发 3 轮、每轮 5 条；`python scripts/titles/gen_titles.py` 把 `scripts/titles/prompt_all.md` 的五种类型在**同一会话里串行**发 5 次（每次 5 条，第 2 轮起自动带「再帮我设计…」与「不要和之前设计的标题重复」）。每型条数只由正文的「设计 5 个」决定，工具只追加一行输出格式（一行一条、不要编号/解释/引号），**不补条数行、也没有命令行开关**；改条数就是改正文，五型一起改。`--ban "词1  词2"`（两个空格分隔）填进每型末尾那行禁用词，不给就整行不发。**默认不做模型审查**：候选原样摆到会话里由用户逐条审，`--review` 才加一步 `deepseek-v4.1-flash` 初筛，且只作参考。产物只进库，不分配给某一期、不写 `标题.txt`；模型固定 `gemini-4-carbon`；候选报告在 `.dsh/tmp/titles/`；每类开跑前把 `--dry-run` 的完整请求给用户审核。调用会收费，没有用户批准不跑真接口（`--dry-run` 只打印请求）。
+- **入库**：只有用户逐条通过的句子才用 `python scripts/titles/add_titles.py --type T01 --titles "..."` 追加进 `docs/titles/基础标题库.md`：按类型库顺序建节、归一化去重、拒绝超过 60 字，编号不入库，库句不记播放量、发布时间与来源。
 - **接口调用统一走 `src/icon_detect/llm/`**（`LLMClient` / `chat_completion` / `LLMConfig`）：调用方只给 messages，模块不注入任何 system 提示词、不拼历史，单次费用只由调用正文决定。base_url / 模型 / key 按 **显式参数 → 环境变量（`AMR_BASE_URL` / `AMR_MODEL` / `AMR_API_KEY`）→ 仓库根目录 `.env` → 模块默认值** 解析，换端点或换模型不用改调用代码：`LLMClient().with_model("…")`、`LLMConfig.replace(base_url="…")`，或直接改环境变量。
-- 建库出句是另一个工具：`python scripts/titles/gen_library.py --type T01` 按 `scripts/titles/prompt_lib.md` 的单个类型在**同一会话串行**发 3 轮、每轮 5 条（第 2 轮起自动带「再帮我设计…」与「不要和之前设计的标题重复」），一次只跑一个类型，每类开跑前把完整请求给用户审核。候选在会话里逐条审，只有用户明确通过的句子才用 `python scripts/titles/add_titles.py --type T01 --titles "..."` 追加进 `docs/titles/基础标题库.md`：按类型库顺序建节、归一化去重、拒绝超过 60 字，编号不入库，库句不记播放量、发布时间与来源。`--dry-run` 只打印请求。
 - 标题生成是**手动触发**的，不接在 `clip` / `clip-batch` 里；投稿工具（`scripts/bili_upload.mjs`）把同级 `标题.txt` 当外部输入，缺失即失败。
 - `node scripts/update_history.mjs`（`--fix` 回写，写入前备份 `.bak`）从 B 站稿件管理拉取真实标题/状态，同步 `docs/titles/历史标题.md`；时间统一按北京时间 GMT+8。脚本从自身位置解析工作区根目录，须在 `scripts/` 下运行。
 
@@ -303,7 +307,7 @@ python tools/classify_dir.py data/test -o output/roi_results --save-roi
 
 ## Development
 
-- **Tests**: `pytest tests/ -q -p no:cacheprovider` (363 tests: 17 CLI mode（含采样率默认 60fps）+ 17 ROI 管道（整帧/窄带判定等价、几何、filter 构造）+ 5 判定批处理（分类器批量等价、OCR 并发等价、帧序不变）+ 11 分段并行导出（分发顺序、并行路数、命令构造、失败传播、真跑拼接）+ 46 auto-cut (cut-button/filter-graph/recipe/manifest/suffix-resolution/OCR 锚点透传/落地清单估计校验/落地估计只看片头第一段) + 81 main-pipeline layout/recipe-cache/stats-parser/map-correction/tail-overlap-dedup/归一化起点/尾段与节拍交互/导弹图标重叠合并/落地 OCR 消失判定 + 63 节拍量化（含片头相位垫片：垫片解算、源区间取法、插入位置与不重叠；网格漂移校验） + 11 节拍真实数据 + 7 cover-candidate + 53 cover-review + 5 BGM 拼接长度换算 + 47 标题工具与 LLM 客户端（配置解析/请求体/usage/重试与鉴权分流，出句、初筛与建库的纯函数，不调接口）; the cache plugin is blocked by the file sandbox).
+- **Tests**: `pytest tests/ -q -p no:cacheprovider` (366 tests: 17 CLI mode（含采样率默认 60fps）+ 17 ROI 管道（整帧/窄带判定等价、几何、filter 构造）+ 5 判定批处理（分类器批量等价、OCR 并发等价、帧序不变）+ 11 分段并行导出（分发顺序、并行路数、命令构造、失败传播、真跑拼接）+ 48 auto-cut (cut-button/filter-graph/recipe/manifest/suffix-resolution/OCR 锚点透传/落地清单估计校验/落地估计只看片头第一段/探测副本帧率) + 81 main-pipeline layout/recipe-cache/stats-parser/map-correction/tail-overlap-dedup/归一化起点/尾段与节拍交互/导弹图标重叠合并/落地 OCR 消失判定 + 64 节拍量化（含片头相位垫片：垫片解算、源区间取法、插入位置与不重叠、无导弹期补片头；网格漂移校验） + 11 节拍真实数据 + 7 cover-candidate + 53 cover-review + 5 BGM 拼接长度换算 + 47 标题工具与 LLM 客户端（配置解析/请求体/usage/重试与鉴权分流，出句、初筛与建库的纯函数，不调接口）; the cache plugin is blocked by the file sandbox).
 - **Dependencies**: managed via `uv pip install`. `requirements.txt` lists 6 packages (opencv-python, numpy, torch, rapidocr, onnxruntime, pytest).
 - GPU (CUDA) is optional; PyTorch falls back to CPU.
 - Template files live in `template/` and are required for detection. `template/icon_classifier.pt` is optional but required for the default classifier-only mode.
