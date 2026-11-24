@@ -222,10 +222,11 @@ speed         = base_sec / quantum = base_sec * bpm / (beats * 60)
 - 默认 `--bpm 90`（`data/bgm.wav` 实测 90.00 bpm，全程恒定）；`--beats 4`、`base_sec 2.8` -> `speed = 1.05`，一个拍组 2.666667s。倍速只作为推导结果存在，**不要手写**；`DEFAULT_SPEED`(1.45) 只在没有 `beat` 段的清单上兜底。
 - **BGM 素材**（`data/bgm.wav`）：44.1 kHz / 16 bit / 立体声，472.000s = 708 拍 = 177 小节。拼法 = 原曲（`data/bgm_src.wav`，90.00 bpm、155.504s = 58.314 小节）原样播完，尾部补 **1.829s 数字静音**凑满最后一个小节（每段 157.333s = 236 拍 = 59 小节），再从头接一遍，共 3 段。接缝前 1.83s 是 100% 全零、接缝前 50ms 的 |Δx| 为 0，接缝后 50ms 最大 0.148（低于全局 p99.9 的 0.290），无爆音；段长是整数拍、整数小节，拍相位不漂。原曲首样本非零（+0.137/-0.104），每段开头加 5ms 余弦淡入。整体响度 **-15.30 LUFS**、真峰 -4.70 dBFS（增益 -5.40 dB）。比 `data/bgm_old.wav` 的 -13.8 LUFS 低 1.5 dB：这首被压得更狠（30–60Hz 能量占比约 47%，旧曲约 24%；1–5kHz 也存在感翻倍），同 LUFS 下听感明显更满、成片混音真峰会冲到 +1.4 dBFS，降 1.5 dB 后落在 0 dBFS 以内。成片时长超过 472s 才会出现 BGM 放完，`render.py` 用 `apad,atrim` 裁到输出时长，不循环。
 - `base_sec` 不能写死：它跟 `--fixed-duration-frames` 联动，改了固定时长倍速必须跟着变。`--bpm 0` 关闭量化。
-- **重拍对齐（片头相位垫片，`planner.apply_head_phase_pad`）**：切点落在拍组边界、击杀落在段首后 2.0s（= 2.857 拍），两者只有一个是"踩在重拍上"的那个，要踩重拍的是**击杀**。做法是不动 BGM 入场点（导弹落地那一刻），只在**片头之后、正文第一段之前**补一段垫片，把整条拍组网格平移到"击杀 ≡ 重拍"的相位上。
+- **重拍对齐（片头相位垫片，`planner.apply_head_phase_pad`）**：切点落在拍组边界、击杀落在段首后 2.0s（= 2.857 拍），两者只有一个是"踩在重拍上"的那个，要踩重拍的是**击杀**。做法是不动 BGM 入场点（导弹落地那一刻），只在**片头末尾**补一段垫片，把整条拍组网格平移到"击杀 ≡ 重拍"的相位上。
   - 重拍网格原点 = 落地切镜（BGM 从这里进场）+ `BGM_DOWNBEAT_SEC`（0.6527s，`data/bgm.wav` 第一个重拍在素材内的位置），周期 = `BGM_BEATS_PER_BAR`(4) × 一拍 = 一小节 = 2.666667s，**与拍组等长**，所以补一次、后面每段的击杀都在重拍上；拍组不是小节整数倍时（`grid_matches_bar` 为假）只有第一次击杀踩得上。换 BGM 必须重测这两个常量。
   - 垫片长度由 `head_phase_pad(...)` 解：`(片头+垫片+击杀偏移)/speed ≡ 落地/speed + 重拍相位 (mod 一小节)`，取 `0 ≤ p < 一小节`。0101 实测补 **0.302s**（片头 31.933s、第一阶段估的落地 11.150s、第二阶段成片重扫 11.167s），38 个量化单元的击杀相对重拍偏差 **≤16ms**；切点因此落在第 2 拍后 0.079s。
-  - 垫片源区间按"先紧贴正文第一段起点往前（补出来的就是第一击的铺垫，播放无缝）、不够再紧贴后面各段起点往前、最后用最长空闲区"的顺序取（`beats.head_pad_pieces`），取过的区间立刻记为占用，所以多段拼接也不重叠、不压到任何一段上；源里凑不够就如实少补（`ClipPlan.head_pad_sec` 小于需要的量）。
+  - 垫片源区间按"先紧贴 `anchor`（片头里与正文第一段连续那串画面的起点）往前、不够再紧贴后面各段起点往前、最后用最长空闲区"的顺序取（`beats.head_pad_pieces`），取过的区间立刻记为占用，所以多段拼接也不重叠、不压到任何一段上；源里凑不够就如实少补（`ClipPlan.head_pad_sec` 小于需要的量）。
+  - **垫片插在 `anchor` 那一串之前**：取点就是这串的起点，垫片结尾正好接上它，画面上"铺垫 → 击杀"一路连贯。**不要插在这一串之后**（正文第一段之前）：那样先播完这一串、再倒回垫片起点重播一遍，同一段铺垫放两次（0102 实测倒回 1.55s、0101 倒回 0.30s）。插点也不越过片头最后一份导弹副本——清单首段必须还是导弹，否则落地锚点废掉；紧跟的那串只补那次相位，事后核对成片帧序：片头段（副本之后的垫片串）源时间必须单调递增。
   - 只动这一处边界：正文各段的源区间、长度、击杀在段内的位置全部不变，BGM 入场点也不变；垫片是 `type="lead"`，不计入 `clip_count`。
   - **正文里的导弹片段靠量化自己回正，不靠片头垫片**：导弹段不补（自然长度），它的零头由紧跟其后的那段 `lead` 尾补吃掉，于是**下一个单元的起点仍落在拍组网格上**——1201–1231 与 0101 共 31 份清单实测，非垫片正文段起点脱离网格 0 处。片头垫片只负责把整条网格平移一次相位。
   - **两种会让网格从中间断开的情况**（片头垫片修不了，只能报警）：导弹接导弹整段不补（`missile_run_unpadded`）、某段补不齐（`unfilled`）。`run_clip` 用 `beats.grid_breaks` 逐段核对起点相位，出现漂移会打印「有 N 处片段起点脱离拍组网格」并把前几处点名——看到就得查那一期。
@@ -256,7 +257,7 @@ speed         = base_sec / quantum = base_sec * bpm / (beats * 60)
 - 量化结果写进清单的 `beat` 段（`bpm`/`beats`/`base_sec`/`quantum_sec`/`speed` + `pad` 策略留痕），第二阶段据此取倍速，所以整条链路只需要一个全局倍速，不必逐段变速。
 - 真实数据（`2026.11` 里唯一未量化过的 1101–1107，282 个正文片段；`python output/tmp/beats_probe/validate_manifests.py --natural` 离线复算，不跑检测）：天然对齐 230；需要补长 43 段（补量中位 1.4s、p90 2.1s、最大 2.5s），其中**借下一段开头 41 段 / 末段往右补 2 段**，合并 9 次，补不齐 0；补长合计 47.70s；违规（未对齐/重叠/越界）0；最长单元 22.40s（那本身就是一段 20.9s 的导弹素材，8 拍组）。`tail` 策略与借补的段数、合并数相同——两种写法吃的是同一段空档，区别只在取紧贴本段结尾那一截、还是紧贴下一段起点那一截（前者是击杀后的空镜，后者是下一击的铺垫）。
 - **离线验证优先**：这套算法只依赖清单里的源区间，改方向/阈值时用上面那个脚本即可，不需要重新检测、解码视频（一次真实检测约 1.5 分钟/期，纯属浪费）。
-- 回归测试：`tests/test_beats.py`（合成用例：`TestBorrowPolicy`（含"下一段是导弹退回尾补""导弹前空档不够仍合并""导弹接导弹两样都不补"）/ `TestTailPolicy` / `TestInvariants` / `TestQuantizeIsolated`（含 `next_type` 是导弹时原样返回不补长））+ `tests/test_beats_realdata.py`（直接读 11 月清单：单元对齐/不重叠/边界/总量不回缩/起点不动/垫片贴住下一段起点，素材盘不在时跳过）+ `TestTailBeatInteraction`（尾段与节拍交互的端到端行为，含"中段借补 + 垫片单独成段"）+ `TestHeadPhasePad`（垫片只补不到一小节、补完击杀与重拍同相位、已对齐时补 0）/ `TestHeadPadPieces`（先贴正文第一段起点往前、不够贴后面各段、多段不重叠、凑不够如实少补）/ `TestApplyHeadPhasePad`（垫片紧跟片头插入、正文与片头长度不变、击杀踩重拍）。
+- 回归测试：`tests/test_beats.py`（合成用例：`TestBorrowPolicy`（含"下一段是导弹退回尾补""导弹前空档不够仍合并""导弹接导弹两样都不补"）/ `TestTailPolicy` / `TestInvariants` / `TestQuantizeIsolated`（含 `next_type` 是导弹时原样返回不补长））+ `tests/test_beats_realdata.py`（直接读 11 月清单：单元对齐/不重叠/边界/总量不回缩/起点不动/垫片贴住下一段起点，素材盘不在时跳过）+ `TestTailBeatInteraction`（尾段与节拍交互的端到端行为，含"中段借补 + 垫片单独成段"）+ `TestHeadPhasePad`（垫片只补不到一小节、补完击杀与重拍同相位、已对齐时补 0）/ `TestHeadPadPieces`（先贴正文第一段起点往前、不够贴后面各段、多段不重叠、凑不够如实少补）/ `TestApplyHeadPhasePad`（垫片插在片头那串连续画面之前、正文与片头长度不变、击杀踩重拍、插点不越过导弹副本）。
 
 ## 封面选取（手动触发）
 
@@ -302,7 +303,7 @@ python tools/classify_dir.py data/test -o output/roi_results --save-roi
 
 ## Development
 
-- **Tests**: `pytest tests/ -q -p no:cacheprovider` (360 tests: 17 CLI mode（含采样率默认 60fps）+ 17 ROI 管道（整帧/窄带判定等价、几何、filter 构造）+ 5 判定批处理（分类器批量等价、OCR 并发等价、帧序不变）+ 11 分段并行导出（分发顺序、并行路数、命令构造、失败传播、真跑拼接）+ 46 auto-cut (cut-button/filter-graph/recipe/manifest/suffix-resolution/OCR 锚点透传/落地清单估计校验/落地估计只看片头第一段) + 81 main-pipeline layout/recipe-cache/stats-parser/map-correction/tail-overlap-dedup/归一化起点/尾段与节拍交互/导弹图标重叠合并/落地 OCR 消失判定 + 60 节拍量化（含片头相位垫片：垫片解算、源区间取法、插入后不重叠；网格漂移校验） + 11 节拍真实数据 + 7 cover-candidate + 53 cover-review + 5 BGM 拼接长度换算 + 47 标题工具与 LLM 客户端（配置解析/请求体/usage/重试与鉴权分流，出句、初筛与建库的纯函数，不调接口）; the cache plugin is blocked by the file sandbox).
+- **Tests**: `pytest tests/ -q -p no:cacheprovider` (363 tests: 17 CLI mode（含采样率默认 60fps）+ 17 ROI 管道（整帧/窄带判定等价、几何、filter 构造）+ 5 判定批处理（分类器批量等价、OCR 并发等价、帧序不变）+ 11 分段并行导出（分发顺序、并行路数、命令构造、失败传播、真跑拼接）+ 46 auto-cut (cut-button/filter-graph/recipe/manifest/suffix-resolution/OCR 锚点透传/落地清单估计校验/落地估计只看片头第一段) + 81 main-pipeline layout/recipe-cache/stats-parser/map-correction/tail-overlap-dedup/归一化起点/尾段与节拍交互/导弹图标重叠合并/落地 OCR 消失判定 + 63 节拍量化（含片头相位垫片：垫片解算、源区间取法、插入位置与不重叠；网格漂移校验） + 11 节拍真实数据 + 7 cover-candidate + 53 cover-review + 5 BGM 拼接长度换算 + 47 标题工具与 LLM 客户端（配置解析/请求体/usage/重试与鉴权分流，出句、初筛与建库的纯函数，不调接口）; the cache plugin is blocked by the file sandbox).
 - **Dependencies**: managed via `uv pip install`. `requirements.txt` lists 6 packages (opencv-python, numpy, torch, rapidocr, onnxruntime, pytest).
 - GPU (CUDA) is optional; PyTorch falls back to CPU.
 - Template files live in `template/` and are required for detection. `template/icon_classifier.pt` is optional but required for the default classifier-only mode.

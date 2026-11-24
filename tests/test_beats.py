@@ -627,7 +627,9 @@ class TestHeadPadPieces:
 
 
 class TestApplyHeadPhasePad:
-    """把垫片插进片头之后、正文第一段之前：正文分毫不动，BGM 入场点不变。"""
+    """垫片插在片头末尾那串连续画面**之前**：正文分毫不动，BGM 入场点不变。"""
+
+    BODY_START = 100.0
 
     def _plan(self, *, head_sec: float = 10.0):
         from icon_detect.montage.beats import grid_matches_bar  # noqa: F401
@@ -638,7 +640,7 @@ class TestApplyHeadPhasePad:
             LabeledTimeRange(60.0, 60.0 + head_sec, "missile"),
         ]
         body = [
-            LabeledTimeRange(100.0, 102.8, "knockdown"),
+            LabeledTimeRange(self.BODY_START, self.BODY_START + 2.8, "knockdown"),
             LabeledTimeRange(110.0, 112.8, "knockdown"),
         ]
         tail = LabeledTimeRange(200.0, 220.0, "tail")
@@ -654,6 +656,35 @@ class TestApplyHeadPhasePad:
             beat_pad="borrow",
             head_count=len(head),
         )
+
+    def _plan_with_head_lead(self, *, lead_sec: float = 2.183):
+        """片头末尾带一串"量化给导弹补的垫片"，紧贴正文第一段起点（真实形态）。"""
+        from icon_detect.montage.planner import ClipPlan
+
+        plan = self._plan()
+        head = [
+            LabeledTimeRange(60.0, 70.0, "missile"),
+            LabeledTimeRange(self.BODY_START - lead_sec, self.BODY_START, LEAD_TYPE),
+        ]
+        return ClipPlan(
+            **{
+                **plan.__dict__,
+                "clips": head + plan.clips[plan.head_count :],
+                "head_count": len(head),
+            }
+        )
+
+    def _kill_phase_gap(self, out, plan) -> float:
+        """击杀落在重拍上的偏差（秒，已按两端口径取最小）。"""
+        first_body = plan.clips[plan.head_count]
+        i = next(k for k, c in enumerate(out.clips) if c is first_body)
+        grid = plan.beat_grid
+        bar = 4 * grid.beat_sec
+        head_sec = sum(c.duration_sec for c in out.clips[:i])
+        kill_out = (head_sec + 2.0) / grid.speed
+        beat_out = 11.167 / grid.speed + 0.6527
+        diff = (kill_out - beat_out) % bar
+        return min(diff, bar - diff)
 
     def _apply(self, plan, *, landing=11.167):
         from icon_detect.montage.planner import apply_head_phase_pad
@@ -694,13 +725,55 @@ class TestApplyHeadPhasePad:
     def test_kill_lands_on_downbeat_after_pad(self):
         plan = self._plan()
         out = self._apply(plan)
-        grid = plan.beat_grid
-        bar = 4 * grid.beat_sec
-        head_sec = sum(c.duration_sec for c in out.clips[: out.head_count + 1])
-        kill_out = (head_sec + 2.0) / grid.speed
-        beat_out = 11.167 / grid.speed + 0.6527
-        diff = (kill_out - beat_out) % bar
-        assert min(diff, bar - diff) < 1e-9
+        assert self._kill_phase_gap(out, plan) < 1e-9
+
+    def test_kill_lands_on_downbeat_with_head_lead(self):
+        """片头末尾已有借来的垫片时，相位照样只补一次、击杀照样踩重拍。"""
+        plan = self._plan_with_head_lead()
+        out = self._apply(plan)
+        assert self._kill_phase_gap(out, plan) < 1e-9
+
+    def test_pad_goes_before_head_tail(self):
+        """垫片插在片头那串连续画面之前：播放顺序接得上，不会倒回去重播。"""
+        plan = self._plan_with_head_lead()
+        out = self._apply(plan)
+        assert out.head_pad_sec > 0
+        assert out.clips[0] is plan.clips[0]  # 导弹副本仍打头，落地锚点不变
+        pad = out.clips[1]
+        assert pad.type == LEAD_TYPE
+        assert out.clips[2] is plan.clips[1]  # 原先那串垫片仍紧贴正文第一段
+        assert out.clips[3:] == plan.clips[2:]
+        # 接缝处源时间连续：垫片结尾 = 那串的起点，那串结尾 = 正文第一段起点
+        assert pad.end_sec == pytest.approx(out.clips[2].start_sec, abs=1e-9)
+        assert out.clips[2].end_sec == pytest.approx(out.clips[3].start_sec, abs=1e-9)
+        assert pad.start_sec < pad.end_sec
+
+    def test_pad_never_before_last_missile_copy(self):
+        """副本与它自己那串垫片源时间连续时，垫片也只插在副本之后。
+
+        这种情形下"往前延伸"会一路走到副本起点、把垫片插到副本前面，清单首段就不再
+        是导弹（落地锚点废掉）；插点只允许落在最后一份副本之后，取不到紧贴的空间就
+        按后面的取点/最长空闲区退让。
+        """
+        from icon_detect.montage.planner import ClipPlan
+
+        plan = self._plan_with_head_lead()
+        head = [
+            LabeledTimeRange(60.0, plan.clips[1].start_sec, "missile"),
+            plan.clips[1],  # 借来的垫片，与副本源时间连续
+        ]
+        contiguous = ClipPlan(
+            **{
+                **plan.__dict__,
+                "clips": head + plan.clips[plan.head_count :],
+                "head_count": len(head),
+            }
+        )
+        out = self._apply(contiguous)
+        assert out.head_pad_sec > 0
+        assert out.clips[0] is contiguous.clips[0]  # 首段仍是导弹
+        assert out.clips[1].type == LEAD_TYPE
+        assert self._kill_phase_gap(out, contiguous) < 1e-9
 
     def test_no_head_leaves_plan_alone(self):
         plan = self._plan()

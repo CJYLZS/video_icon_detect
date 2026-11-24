@@ -573,23 +573,32 @@ def apply_head_phase_pad(
     beats_per_bar: int,
     video_duration: float,
 ) -> ClipPlan:
-    """在片头之后插一段"相位垫片"，把整条拍组网格挪到击杀踩重拍的位置。
+    """在片头末尾插一段"相位垫片"，把整条拍组网格挪到击杀踩重拍的位置。
 
-    只动**片头之后、正文第一段之前**这一段边界：片头（导弹副本）原样不动，所以
-    BGM 在落地切镜那一刻入场的位置不变；补出来的秒数记在片头名下，正文各段的
-    源区间、长度、击杀在段内的位置全部不变。垫片源区间按"先贴正文第一段起点往前、
-    不够再贴后面各段起点、最后用最长空闲区"的优先序取（montage.beats.head_pad_pieces），
-    取不到足够秒数时如实返回（`head_pad_sec` < 需要的量，拍子只能部分纠正）。
+    只动**片头末尾**这一处边界：片头（导弹副本及其垫片）原样不动，所以 BGM 在落地
+    切镜那一刻入场的位置不变；补出来的秒数记在片头名下，正文各段的源区间、长度、
+    击杀在段内的位置全部不变。垫片源区间按"先贴 `anchor` 往前、不够再贴后面各段
+    起点、最后用最长空闲区"的优先序取（`montage.beats.head_pad_pieces`），取不到
+    足够秒数时如实返回（`head_pad_sec` < 需要的量，拍子只能部分纠正）。
 
-    `landing_sec` 是落地切镜在拍组轴（变速前）上的位置，由第一阶段扫源视频得到
-    （与第二阶段同一套"文字消失"判据），同值写进清单供第二阶段直接使用。
+    `anchor` = 片头里与正文第一段连续的那一串内容的起点。量化给导弹补的垫片通常
+    紧贴正文第一段起点，所以片头末尾是一串连续画面；垫片插在**这一串之前**——它的
+    源区间正好结束在 `anchor`，播放上接着这一串往下看，接缝不跳。**不要把垫片插到
+    这一串之后**（即正文第一段之前）：那样画面先播完这一串、再倒回垫片起点重播一遍，
+    看着就是同一段铺垫放两次（0102 实测倒回 1.55s、0101 倒回 0.30s）。
+    插点不会越过片头最后一份导弹副本（`head_count` 之前那段一定是副本），
+    否则清单首段不再是导弹，落地锚点就废了。
+
+    `landing_sec` 是落地切镜在拍组轴（变速前）上的位置，由第一阶段按"末次导弹 OCR
+    命中 + 1 帧"估计，同值写进清单供第二阶段比对。
     """
     grid = plan.beat_grid
     if grid is None or plan.head_count <= 0 or plan.head_count > len(plan.clips):
         return replace(plan, align_sec=landing_sec if grid is not None else None)
-    head = plan.clips[: plan.head_count]
     body = plan.clips[plan.head_count :]
-    head_sec = sum(c.duration_sec for c in head)
+    if not body:
+        return replace(plan, align_sec=landing_sec, head_pad_sec=0.0)
+    head_sec = sum(c.duration_sec for c in plan.clips[: plan.head_count])
     need = head_phase_pad(
         head_sec,
         landing_sec=landing_sec,
@@ -600,28 +609,34 @@ def apply_head_phase_pad(
     )
     if need <= 0.0:
         return replace(plan, align_sec=landing_sec, head_pad_sec=0.0)
+    # 片头末尾与正文第一段连续的那一串（副本之后量化补的垫片）只需要为垫片让出
+    # 一个插点：垫片插在它前面，取点就是它的起点；插在它后面会把画面顺序弄乱。
+    last_copy = max(
+        (i for i in range(plan.head_count) if plan.clips[i].type != LEAD_TYPE),
+        default=-1,
+    )
+    insert_at = plan.head_count
+    anchor = body[0].start_sec
+    for i in range(plan.head_count - 1, last_copy, -1):
+        if abs(plan.clips[i].end_sec - anchor) > 1e-6:
+            break
+        insert_at = i
+        anchor = plan.clips[i].start_sec
     occupied = [(c.start_sec, c.end_sec) for c in plan.clips]
-    # 第一个取点要沿"片头末尾那段连续内容"往前延伸：片头最后一段（量化给导弹补的
-    # 垫片）通常紧贴正文第一段起点，如果直接拿正文起点当取点，那段垫片本身会被
-    # 当成占用、判成"前面没空了"，垫片就跳到后面某一击的前面去——画面顺序会跳。
-    extend_from = body[0].start_sec
-    if head and abs(head[-1].end_sec - extend_from) < 1e-6:
-        extend_from = head[-1].start_sec
-        for prev in reversed(head[:-1]):
-            if abs(prev.end_sec - extend_from) < 1e-6:
-                extend_from = prev.start_sec
-            else:
-                break
     pieces = head_pad_pieces(
         need,
         occupied=occupied,
-        points=[extend_from, *[c.start_sec for c in body]],
+        points=[anchor, *[c.start_sec for c in body]],
         left_bound=0.0,
         right_bound=video_duration,
     )
     pads = [
         LabeledTimeRange(start_sec=a, end_sec=b, type=LEAD_TYPE) for a, b in pieces if b > a
     ]
+    if len(pads) > 1:
+        # 第一段贴着 `anchor`、能接上那一串，排在最后播；其余几段是从后面某一击
+        # 之前取的空闲区（接不上），放前面，别打断这处接缝。
+        pads = [*pads[1:], pads[0]]
     added = sum(p.duration_sec for p in pads)
     stats = plan.beat_stats
     if stats is not None:
@@ -629,7 +644,7 @@ def apply_head_phase_pad(
         stats.head_phase_pad_pieces += len(pads) if pads else 0
     return replace(
         plan,
-        clips=[*head, *pads, *body],
+        clips=[*plan.clips[:insert_at], *pads, *plan.clips[insert_at:]],
         head_pad_sec=added,
         align_sec=landing_sec,
         beat_stats=stats,
