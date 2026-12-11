@@ -274,13 +274,13 @@ speed         = base_sec / quantum = base_sec * bpm / (beats * 60)
 
 ## 标题命名（B站标题）
 
-技能 `.dsh/skills/bilibili-title-cover/SKILL.md`（工作区技能，会话技能目录里名为 `bilibili-title-cover`）是标题规则的事实来源：创作原则、提示词库、14 天查重、编号格式都在技能正文里，**改规则改技能，不要在这里复制一份**。
+技能 `.dsh/skills/bilibili-title-cover/SKILL.md`（工作区技能，会话技能目录里名为 `bilibili-title-cover`）是标题规则的事实来源：核心原则、四路分流、查重复用与编号格式都在技能正文里，**改规则改技能，不要在这里复制一份**。
 
-- 资料在 `docs/titles/`（`标题类型库.md` / `基础标题库.md` / `基础标题库-已打分.md` / `扩展标题库.md` / `反向标题库.md` / `历史标题.md` / `标题打分标准.md`）与 `docs/analytics/播放量分析.md`；索引见 `docs/README.md`。
+- 资料在 `docs/titles/`（`基础标题库.md` / `反向标题库.md` / `标题类型库.md` / `历史标题.md`）与 `docs/analytics/播放量分析.md`；索引见 `docs/README.md`。
 - 定稿 `标题.txt` 在**工作区之外**的 `F:\video_edit\final_backup\<年.月>\<MMDD>\`，只读不复制。查重必须遍历该根目录所有日期目录的 `标题.txt`，不能只读 `历史标题.md`。
-- **每期标题按封面从库挑，没有封面就不定题。** 选题依据只有同级 `封面.jpg`；句子只从 `docs/titles/基础标题库.md` 取，不临场造句、不改写、不把两句拼成一句。该目录里参与标题的是 `封面.jpg`、`标题.txt` 与（仅取「淘汰」数的）`战局统计.txt`；视频、抽帧、`<MMDD>.json`、`cover_candidates/`、`封面_chatgpt*.png`、播放量报表都不读。击杀数、导弹发数、地图、胜负不进短句；成片时长可以进短句，只读 `<MMDD>_bgm.mp4` 的 `format=duration`。
-- **库的句子由模型出，不依赖任何素材。** 两个通道都只发提示词正文：`python scripts/titles/gen_library.py --type T01` 按 `scripts/titles/prompt_lib.md` 的单类型在**同一会话串行**发 3 轮、每轮 5 条；`python scripts/titles/gen_titles.py` 把 `scripts/titles/prompt_all.md` 的五种类型在**同一会话里串行**发 5 次（每次 5 条，第 2 轮起自动带「再帮我设计…」与「不要和之前设计的标题重复」）。每型条数只由正文的「设计 5 个」决定，工具只追加一行输出格式（一行一条、不要编号/解释/引号），**不补条数行、也没有命令行开关**；改条数就是改正文，五型一起改。`--ban "词1  词2"`（两个空格分隔）填进每型末尾那行禁用词，不给就整行不发。**默认不做模型审查**：候选原样摆到会话里由用户逐条审，`--review` 才加一步 `deepseek-v4.1-flash` 初筛，且只作参考。产物只进库，不分配给某一期、不写 `标题.txt`；模型固定 `gemini-4-carbon`；候选报告在 `.dsh/tmp/titles/`；每类开跑前把 `--dry-run` 的完整请求给用户审核。调用会收费，没有用户批准不跑真接口（`--dry-run` 只打印请求）。
-- **入库**：只有用户逐条通过的句子才用 `python scripts/titles/add_titles.py --type T01 --titles "..."` 追加进 `docs/titles/基础标题库.md`：按类型库顺序建节、归一化去重、拒绝超过 60 字，编号不入库，库句不记播放量、发布时间与来源。
+- **零额外视频成本 + 精品小库循环**：不读视频画面、不抽帧，仅读取同级 `封面.jpg`、`<MMDD>.json`（导弹段）、`战局统计.txt`（淘汰与摧毁载具数）与 `<MMDD>_bgm.mp4` 的 `format=duration`，按四路分流从 `docs/titles/基础标题库.md` 挑句（14 天硬防撞，45 天以上可循环复用）。标题挑选、审核与库维护不委托给 DSH。
+- **按需补句**：仅在某类确有缺口时调用 `python scripts/titles/gen_library.py --type T01`（`scripts/titles/prompt_lib.md` 单类型同会话串行 3 轮 × 5 条）或 `python scripts/titles/gen_titles.py`（`scripts/titles/prompt_all.md` 多风格同会话串行，支持 `--ban`）。只发提示词正文与一行输出格式后缀，默认不做模型审查，由用户逐条审定；调用会收费，开跑前须先 `--dry-run` 确认。
+- **入库**：只有用户逐条通过、且满足三条文案底线的句子才用 `python scripts/titles/add_titles.py --type T01 --titles "..."` 追加进 `docs/titles/基础标题库.md`：按类型库顺序建节、归一化去重、拒绝超过 24 字，编号不入库，不记播放量与来源。
 - **接口调用统一走 `src/icon_detect/llm/`**（`LLMClient` / `chat_completion` / `LLMConfig`）：调用方只给 messages，模块不注入任何 system 提示词、不拼历史，单次费用只由调用正文决定。base_url / 模型 / key 按 **显式参数 → 环境变量（`AMR_BASE_URL` / `AMR_MODEL` / `AMR_API_KEY`）→ 仓库根目录 `.env` → 模块默认值** 解析，换端点或换模型不用改调用代码：`LLMClient().with_model("…")`、`LLMConfig.replace(base_url="…")`，或直接改环境变量。
 - 标题生成是**手动触发**的，不接在 `clip` / `clip-batch` 里；投稿工具（`scripts/bili_upload.mjs`）把同级 `标题.txt` 当外部输入，缺失即失败。
 - `node scripts/update_history.mjs`（`--fix` 回写，写入前备份 `.bak`）从 B 站稿件管理拉取真实标题/状态，同步 `docs/titles/历史标题.md`；时间统一按北京时间 GMT+8。脚本从自身位置解析工作区根目录，须在 `scripts/` 下运行。

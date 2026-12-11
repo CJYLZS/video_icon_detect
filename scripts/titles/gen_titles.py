@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""gen_titles.py —— 用提示词库调 gemini-4-carbon 出候选标题，可选接模型初筛。
+"""gen_titles.py —— 用提示词库调 gemini-4-carbon 出候选短句，给 `docs/titles/基础标题库.md` 扩库用，可选接模型初筛。
+
+    只发提示词正文，不依赖任何素材：不读封面、视频、战局统计或定稿目录。产物是库的候选，
+    不分配给某一期、也不写 `标题.txt`——每期标题由主审按该期封面从库里挑。
 
 用法：
     # 只打印将发出的请求，不联网、不花钱
@@ -29,7 +32,7 @@
       `keep` / `maybe` / `drop` 由四条机械算出，不打分、不排名。
     - 接口调用走 `src/icon_detect/llm/`：本文件只给 messages，客户端不注入任何提示词；
       base_url / 模型 / key 按 显式参数 → 环境变量 → `.env` → 默认值 解析。
-    - 本工具只产出候选：查重、分配到哪一期、写 `标题.txt` 都由主审在会话里做。
+    - 本工具只产出库的候选：审核、入库、按封面挑到哪一期、查重与写 `标题.txt` 都由主审在会话里做。
     - 每次出句都会产生费用：没有用户批准不要跑真接口，先用 `--dry-run` 把请求打印出来。
 """
 
@@ -328,7 +331,7 @@ def build_report(meta: dict, versions: list[dict], candidates: list[dict]) -> tu
            if meta["review_model"] else ""),
         f"- 生成时间 {meta['generated_at']}",
         "",
-        "候选只供主审用：由用户在会话里挑，查重、分配到哪一期、写 `标题.txt` 都在会话里做。",
+        "候选只供主审扩库用：由用户逐条判，留下的句子用 add_titles.py 入库；每期标题按封面从库里挑，查重与写 `标题.txt` 都在会话里做。",
         "",
     ]
     if candidates:
@@ -393,7 +396,7 @@ def main() -> int:
         except (AttributeError, ValueError):
             pass
 
-    parser = argparse.ArgumentParser(description="按提示词库出候选标题，可选初筛")
+    parser = argparse.ArgumentParser(description="按提示词库出候选短句，给基础标题库扩库用，可选初筛")
     parser.add_argument("--prompts", default=str(DEFAULT_PROMPTS), help="提示词库文件")
     parser.add_argument("--ban", default="",
                         help="本轮禁用的关键词/句式，两个空格分隔；不给就不发这一行")

@@ -2,6 +2,9 @@
 # -*- coding: utf-8 -*-
 """gen_library.py —— 按单个类型出句，产出待审候选，不写库。
 
+    只发提示词正文，不依赖任何素材：不读封面、视频、战局统计或定稿目录。产物是库的候选，
+    不分配给某一期、也不写 `标题.txt`——每期标题由主审按该期封面从库里挑。
+
 用法：
     python scripts/titles/gen_library.py --list
     python scripts/titles/gen_library.py --type T01 --dry-run

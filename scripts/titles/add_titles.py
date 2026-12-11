@@ -12,7 +12,7 @@
     - 只在用户逐条审核通过后调用；本工具不做判断、不改写句子、不加编号。
     - 候选按 `|` 或换行拆分，自动去掉粘贴带来的编号与列表符号。
     - 类型小节按 `docs/titles/标题类型库.md` 的 `## T01 名称` 顺序建，缺就插在正确位置。
-    - 归一化后与库内任何一句重复的直接拒绝并列出；空句、超过 60 字的也拒绝。
+    - 归一化后与库内任何一句重复的直接拒绝并列出；空句、超过 24 字的也拒绝。
     - 不记播放量、发布时间与来源，句中保留原标点与字间空格。
 """
 
@@ -30,7 +30,7 @@ import gen_titles as gt  # noqa: E402
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LIB = ROOT / "docs" / "titles" / "基础标题库.md"
 DEFAULT_TYPES = ROOT / "docs" / "titles" / "标题类型库.md"
-MAX_LEN = 60
+MAX_LEN = 24
 SECTION_RE = re.compile(r"^##\s+(T\d{2})\s+(.+?)\s*$")
 PART_RE = re.compile(r"^\s*(?:[-*•·—]+\s*|\d{1,2}\s*[.、)）]\s*|[（(]\d{1,2}[)）]\s*)")
 
