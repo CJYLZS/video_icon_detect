@@ -59,7 +59,7 @@ $videoDir = 'F:\video_edit\final_backup\2026.10\1028'
 .venv\Scripts\python.exe tools\cover_review.py overview 'F:\video_edit\final_backup\experiment\sample' --date 2026-10-28
 ```
 
-历史路径仍按 `<输入目录的祖父目录>/<YYYY.MM>/<MMDD>/` 查找。只使用精确名 `封面.jpg` / `封面.jpeg` / `封面.png`（扩展名不区分大小写），忽略 `封面_chatgpt*.png`。同一天有多个原封面会报歧义；缺封面的日期显示 MISSING COVER，并写入 JSON。缺前两天时如实说明查重不完整，不把更早的图充作前两天。
+历史路径仍按 `<输入目录的祖父目录>/<YYYY.MM>/<MMDD>/` 查找；月份不补零的目录（如 `2027.1`）按 `<YYYY.M>` 再找一次，两种命名都能取到前七日封面。只使用精确名 `封面.jpg` / `封面.jpeg` / `封面.png`（扩展名不区分大小写），忽略 `封面_chatgpt*.png`。同一天有多个原封面会报歧义；缺封面的日期显示 MISSING COVER，并写入 JSON。缺前两天时如实说明查重不完整，不把更早的图充作前两天。
 
 ## 2. 入围放大与原图复核
 

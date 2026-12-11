@@ -185,6 +185,15 @@ def pages(items: list[dict], run: Path, *, prefix: str, per_page: int,
     return paths
 
 
+def month_day_dir(parent: Path, day: date) -> Path | None:
+    """Resolve a sibling day folder under `<YYYY.MM>` or the unpadded `<YYYY.M>`; None when absent."""
+    for name in (day.strftime("%Y.%m"), f"{day.year}.{day.month}"):
+        folder = parent / name / day.strftime("%m%d")
+        if folder.is_dir():
+            return folder
+    return None
+
+
 def history(video: Path, day: date, run: Path) -> list[dict]:
     """Inspect exactly seven calendar days, including adjacent month/year dirs."""
     entries = []
@@ -193,9 +202,9 @@ def history(video: Path, day: date, run: Path) -> list[dict]:
     label_font = font(18)
     for offset in range(1, 8):
         previous = day - timedelta(days=offset)
-        folder = video.parent.parent / previous.strftime("%Y.%m") / previous.strftime("%m%d")
+        folder = month_day_dir(video.parent.parent, previous)
         found = sorted((p for p in folder.iterdir() if p.name.casefold() in COVER_NAMES and p.is_file()),
-                       key=lambda p: p.name) if folder.is_dir() else []
+                       key=lambda p: p.name) if folder is not None else []
         entry = dict(date=previous.isoformat(), days_ago=offset, recent=offset <= 2,
                      status="missing", source=None)
         x, y = (offset - 1) % 3 * 360, (offset - 1) // 3 * 256
