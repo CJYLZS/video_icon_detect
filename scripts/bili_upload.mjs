@@ -8,7 +8,8 @@
  *      只认「自己的」浏览器：端口上必须是 msedge + 本工具的 --user-data-dir，
  *      被别的程序（chatgpt 的浏览器、系统里的 Chrome）占着就直接报错，绝不串 session。
  *   2. 打开创作中心投稿页，注入 <目录名>_bgm.mp4
- *   3. 填标题（标题.txt）、加封面（4:3 比例图上，先勾「双比例同步改动」）、
+ *   3. 填标题（标题.txt）、填简介（固定文案：怎么进这个模式 + 匹配不进去怎么办，--desc 可覆盖）、
+ *      加封面（4:3 比例图上，先勾「双比例同步改动」）、
  *      选创作声明（内容为自制：未经作者允许，禁止转载）、选分区（游戏）
  *   4. 开启定时发布，把日期设为目录名对应日期，时间设为 19:00
  *   5. 写标签：固定为「和平精英 / 大战场 / 游戏日常 / 精彩集锦 / 原创」，
@@ -37,6 +38,10 @@
  *   node bili_upload.mjs 0918 --topic 和平精英激战金秋        # 参与话题
  *   node bili_upload.mjs 0918 --tags "和平精英,大战场,原创"    # 覆盖默认标签
  *   node bili_upload.mjs 0918 --tags none                    # 不碰标签区
+ *   node bili_upload.mjs 0918 --desc "第一行\n第二行"          # 覆盖默认简介（\n 或真换行都算换行）
+ *   node bili_upload.mjs 0918 --desc none                    # 简介留空
+ *   node bili_upload.mjs --tags-only                        # 只给当前打开的那张投稿页整理标签
+ *   node bili_upload.mjs --desc-only                        # 只给当前打开的那张投稿页重填简介
  *   node bili_upload.mjs 0918 --time 19:00                  # 覆盖发布时间（默认 19:00）
  *   node bili_upload.mjs 0918 --upload-wait 0               # 提交前不等视频上传完成（默认等 30 分钟）
  *   node bili_upload.mjs --attach-only                      # 只起/连浏览器（首次登录用它），不投稿
@@ -96,10 +101,24 @@ const PROFILE_DIR = process.env.LOCALAPPDATA
 const STATEMENT_TEXT = '内容为自制：未经作者允许，禁止转载';
 const PARTITION = '游戏';
 
+// 简介固定文案：每个元素是一行，空字符串代表一行空行（Quill 里就是一个只含 <br> 的空段落）。
+// 用行数组而不是一整段字符串，是为了核对时能逐段比对。
+const DEFAULT_DESCRIPTION_LINES = [
+  '怎么进入这个模式？',
+  '和平精英->创意工坊->大战场->突破模式（荣都/沙漠绿洲/海湾基地）',
+  '',
+  '匹配不进去怎么办？',
+  '大战场模式用微信登录匹配得更快，只要不是特别冷门的时段，三张地图都能匹配进去',
+  '如果使用QQ登录，只有海湾基地匹配比较快，荣都匹配比较慢，沙漠绿洲基本匹配不进去',
+];
+// 简介（Quill 富文本）编辑器：靠 placeholder 精确定位，同页另一个 Quill 是"动态描述"（隐藏的）
+const DESC_SEL = '[data-placeholder="填写更全面的相关信息，让更多的人能找到你的视频吧"]';
+
 const args = process.argv.slice(2);
 const SUBMIT = args.includes('--submit');
 const ATTACH_ONLY = args.includes('--attach-only'); // 只起/连浏览器，不读素材也不投稿
 const TAGS_ONLY = args.includes('--tags-only');     // 只给当前打开的那张投稿页整理标签，不投稿
+const DESC_ONLY = args.includes('--desc-only');     // 只给当前打开的那张投稿页重填简介，不投稿
 const PLAN = args.includes('--plan');               // 只校验素材并列计划，不碰浏览器
 const FORCE = args.includes('--force');             // 批量时重投已有投稿记录的目录
 const ALL = args.includes('--all');                 // 批量：根目录下所有一级目录
@@ -113,6 +132,7 @@ const TIME = argVal('--time', '19:00');
 const DATE_OVERRIDE = argVal('--date', null);
 const TOPIC = argVal('--topic', null); // 可选：参与话题的精确名称
 const TAGS_ARG = argVal('--tags', null); // 可选：覆盖默认标签（逗号分隔；none = 不设标签）
+const DESC_ARG = argVal('--desc', null); // 可选：覆盖默认简介（\n 分行为换行；none = 不填简介）
 const UPLOAD_WAIT_MIN = Number(argVal('--upload-wait', '30')); // 提交前等视频上传完成的上限（分钟），0 = 不等
 const CDP_PORT = Number(argVal('--port', String(DEFAULT_PORT)));
 const LOGIN_WAIT_MIN = Number(argVal('--login-wait', '5')); // 未登录时在窗口里等登录的分钟数，0 = 直接退出
@@ -131,21 +151,30 @@ const TAGS = (() => {
   return raw.split(',').map((s) => s.trim()).filter(Boolean);
 })();
 
+// 简介正文：默认用 DEFAULT_DESCRIPTION_LINES；--desc 覆盖（真换行或字面 "\n" 都当换行）
+const DESC_LINES = (() => {
+  if (DESC_ARG === null) return DEFAULT_DESCRIPTION_LINES;
+  const raw = DESC_ARG.replace(/\\n/g, '\n');
+  if (!raw.trim() || /^(none|off|-)$/i.test(raw.trim())) return [];
+  return raw.split('\n').map((s) => s.trim());
+})();
+
 // 目标目录 = 位置参数，两种写法都行：
 //   ① 4 位日期目录名 —— 相对脚本目录，如 0920
 //   ② 绝对/相对路径 —— 素材留在剪辑盘上时直接指过去，不必往工作目录拷或建链接
 // 批量模式下位置参数也可以当根目录用（--dirs/--all 在场时）
-const VALUE_OPTS = ['--time', '--date', '--topic', '--tags', '--upload-wait', '--port', '--login-wait', '--root', '--dirs', '--result-json'];
+const VALUE_OPTS = ['--time', '--date', '--topic', '--tags', '--desc', '--upload-wait', '--port', '--login-wait', '--root', '--dirs', '--result-json'];
 const optValueIdx = new Set(VALUE_OPTS.map((f) => args.indexOf(f) + 1).filter((i) => i > 0));
 const TARGET_ARG = args.find((a, i) => !a.startsWith('--') && !optValueIdx.has(i));
-if (!TARGET_ARG && !ATTACH_ONLY && !TAGS_ONLY && !BATCH_SPEC) {
-  console.error('用法: node bili_upload.mjs <MMDD | 目录路径> [--submit] [--date YYYY-MM-DD] [--time HH:MM] [--topic 话题名] [--tags 标签1,标签2]');
+if (!TARGET_ARG && !ATTACH_ONLY && !TAGS_ONLY && !DESC_ONLY && !BATCH_SPEC) {
+  console.error('用法: node bili_upload.mjs <MMDD | 目录路径> [--submit] [--date YYYY-MM-DD] [--time HH:MM] [--topic 话题名] [--tags 标签1,标签2] [--desc "简介文本"]');
   console.error('      node bili_upload.mjs --root <根目录> --dirs 1001-1010 [--all] [--submit] [--plan]');
   console.error('  例: node bili_upload.mjs 0920');
   console.error('  例: node bili_upload.mjs "F:/video_edit/final_backup/0920"');
   console.error('  例: node bili_upload.mjs --root "F:/video_edit/final_backup/2026.10" --dirs 1001-1010 --plan');
   console.error('  例: node bili_upload.mjs --attach-only   # 只起浏览器并登录，不投稿');
   console.error('  例: node bili_upload.mjs --tags-only     # 只给当前打开的那张投稿页整理标签');
+  console.error('  例: node bili_upload.mjs --desc-only     # 只给当前打开的那张投稿页重填简介');
   process.exit(1);
 }
 
@@ -329,6 +358,7 @@ function printTarget(t, i, total) {
   log(`  目录  : ${t.dir}`);
   log(`  视频  : ${t.videoPath} (${t.videoMB} MB)`);
   log(`  标题  : ${t.title}`);
+  log(`  简介  : ${DESC_LINES.length ? `${DESC_LINES.length} 行 / ${DESC_LINES.join('').length} 字` : '(不填)'}`);
   log(`  封面  : ${t.coverPath ?? '(无)'}`);
   log(`  标签  : ${TAGS.length ? TAGS.join(' / ') : '(不设标签)'}`);
   log(`  发布  : ${t.publishDate} ${TIME}`);
@@ -555,7 +585,7 @@ async function ensureLogin(context) {
 }
 
 async function attach() {
-  log(`[1/12] 自动化 Edge: ${cdpUrl(CDP_PORT)}`);
+  log(`[1/13] 自动化 Edge: ${cdpUrl(CDP_PORT)}`);
   const { port, started } = await pickPort();
 
   const browser = await chromium.connectOverCDP(cdpUrl(port), { timeout: 30000 })
@@ -652,7 +682,7 @@ async function uploadPageState(page) {
 }
 
 async function gotoUploadPage(context, { fresh = false, newTab = false } = {}) {
-  log(`[2/12] 打开投稿页`);
+  log(`[2/13] 打开投稿页`);
   let page = newTab ? null : context.pages().find((p) => p.url().includes('/platform/upload/video'));
   if (!page) page = await context.newPage();
   await page.bringToFront().catch(() => {});
@@ -696,12 +726,12 @@ async function setVideoFile(page, videoPath, { expectEmpty = false } = {}) {
     // 批量模式下页面本该是空的：这里冒出视频，就可能是上一个视频的残留 —— 继续填字段
     // 会把标题、封面、定时全按到那个视频上，投错稿。宁可跳过这条让人工看。
     if (expectEmpty) fail(`页面已有视频（${existing.task.join(' | ')}），批量模式下不继续，以免投错稿；请人工清空页面后重跑`);
-    log(`[3/12] 页面已有视频，跳过注入（${existing.task.join(' | ')}）`);
+    log(`[3/13] 页面已有视频，跳过注入（${existing.task.join(' | ')}）`);
     return;
   }
 
   const sizeMB = (statSync(videoPath).size / 1048576).toFixed(0);
-  log(`[3/12] 注入视频: ${path.basename(videoPath)} (${sizeMB} MB)`);
+  log(`[3/13] 注入视频: ${path.basename(videoPath)} (${sizeMB} MB)`);
 
   // 注入 + 竞态自愈：DOM.setFileInputFiles 会立刻派发 change，但页面那侧的上传 SDK 若还没 init，
   // 这次 change 会在 handler 里抛错并被吞掉（实测 "Cannot read properties of null (reading 'uploader')"
@@ -753,7 +783,7 @@ async function setVideoFile(page, videoPath, { expectEmpty = false } = {}) {
 }
 
 async function setTitle(page, title) {
-  log(`[4/12] 填写标题: ${title}`);
+  log(`[4/13] 填写标题: ${title}`);
   const t = page.locator('input[placeholder="请输入稿件标题"]').first();
   await t.click({ timeout: 10000 });
   await t.fill('');
@@ -763,17 +793,72 @@ async function setTitle(page, title) {
   log('      ✓');
 }
 
+// 简介是 Quill 富文本：内容不在 input.value 里，必须往 contenteditable 里敲。
+// Enter 生成一个新段落（对应一行），空行就靠"空段落"表达，读回时 p 的文案是空串。
+async function setDescription(page, lines) {
+  if (!lines.length) { log('[5/13] 跳过简介（--desc none）'); return null; }
+  const chars = lines.join('').length;
+  log(`[5/13] 填写简介（${lines.length} 行 / ${chars} 字）`);
+
+  const ed = page.locator(DESC_SEL).first();
+  await ed.waitFor({ state: 'visible', timeout: 30000 }).catch(() => {});
+  if (!(await ed.count())) { log('      (!) 没找到简介编辑器（简介区可能没渲染），跳过'); return null; }
+
+  // 读回时按段落比对：Quill 的 innerText 会给空段落多吐一个换行，直接比字符串必然不一致
+  const readParas = () => page.evaluate((sel) => {
+    const e = document.querySelector(sel);
+    if (!e) return null;
+    const ps = [...e.querySelectorAll('p')].map((p) => p.innerText.replace(/\u00a0/g, ' ').trim());
+    return ps.length === 1 && ps[0] === '' ? [] : ps;
+  }, DESC_SEL);
+
+  const cur = await readParas();
+  if (cur && JSON.stringify(cur) === JSON.stringify(lines)) {
+    log('      已是目标内容，跳过');
+    return cur;
+  }
+  if (cur && cur.length) log(`      已有内容 ${cur.length} 行，清空后重填`);
+
+  await ed.click({ timeout: 10000 });
+  await page.keyboard.press('Control+A');
+  await page.keyboard.press('Delete');
+  await sleep(300);
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i]) await page.keyboard.insertText(lines[i]);
+    if (i < lines.length - 1) await page.keyboard.press('Enter');
+  }
+  await sleep(900);
+
+  const got = (await readParas()) ?? [];
+  const same = JSON.stringify(got) === JSON.stringify(lines);
+  const counted = await page.evaluate(() => {
+    const m = (document.querySelector('.desc-container .desc-text-wrp')?.innerText || '').match(/(\d+)\s*\/\s*(\d+)/);
+    return m ? { n: Number(m[1]), max: Number(m[2]) } : null;
+  });
+  if (same) {
+    log(`      简介已写入 ✓${counted ? `（${counted.n}/${counted.max} 字）` : ''}`);
+  } else {
+    // 不中断投稿：简介残缺不影响稿件本身，核对里会标出来，人工补一下即可
+    const firstDiff = lines.findIndex((l, i) => got[i] !== l);
+    const where = firstDiff >= 0
+      ? `第 ${firstDiff + 1} 行起不同`
+      : `行数不同（期望 ${lines.length} 行，实际 ${got.length} 行）`;
+    log(`      (!) 简介读回与目标不一致：${where}`);
+  }
+  return got;
+}
+
 async function setCover(page, coverPath) {
-  if (!coverPath) { log('[5/12] 跳过封面（目录下无可用封面图）'); return; }
+  if (!coverPath) { log('[6/13] 跳过封面（目录下无可用封面图）'); return; }
 
   // 已设置过封面则跳过（.cover-empty-pill 是「添加封面」空态占位）
   const alreadySet = await page.evaluate(() => !document.querySelector('.cover-empty-pill'));
   if (alreadySet) {
-    log('[5/12] 封面已设置，跳过');
+    log('[6/13] 封面已设置，跳过');
     return;
   }
 
-  log(`[5/12] 设置封面: ${path.basename(coverPath)}`);
+  log(`[6/13] 设置封面: ${path.basename(coverPath)}`);
 
   // 打开封面弹窗
   const pill = page.locator('.cover-empty-pill').first();
@@ -826,7 +911,7 @@ async function setCover(page, coverPath) {
 }
 
 async function setStatement(page) {
-  log(`[6/12] 创作声明: 内容无需标注 + ${STATEMENT_TEXT}`);
+  log(`[7/13] 创作声明: 内容无需标注 + ${STATEMENT_TEXT}`);
   const input = page.locator('input[placeholder="请选择符合您视频内容的创作声明"]').first();
   await input.scrollIntoViewIfNeeded().catch(() => {});
 
@@ -896,7 +981,7 @@ async function setStatement(page) {
 }
 
 async function setPartition(page, name) {
-  log(`[7/12] 分区: ${name}`);
+  log(`[8/13] 分区: ${name}`);
   const controller = page.locator('.video-human-type .select-controller').first();
   await controller.scrollIntoViewIfNeeded().catch(() => {});
   await controller.click({ timeout: 15000 });
@@ -949,7 +1034,7 @@ async function closeFloatingPanels(page) {
 }
 
 async function setSchedule(page, dateStr, timeStr) {
-  log(`[8/12] 定时发布: ${dateStr} ${timeStr}`);
+  log(`[9/13] 定时发布: ${dateStr} ${timeStr}`);
 
   // 打开定时开关
   const sw = page.locator('.time-container .switch-container').first();
@@ -1078,8 +1163,8 @@ async function setSchedule(page, dateStr, timeStr) {
 
 // 可选步骤：参与话题。传入精确话题名则搜索并选中；未传入则整段跳过。
 async function setTopic(page, topicName) {
-  if (!topicName) { log('[10/12] 跳过话题（未传 --topic）'); return; }
-  log(`[10/12] 参与话题: ${topicName}`);
+  if (!topicName) { log('[11/13] 跳过话题（未传 --topic）'); return; }
+  log(`[11/13] 参与话题: ${topicName}`);
 
   const dlgOpen = () => page.evaluate(() => {
     const isVis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
@@ -1157,8 +1242,8 @@ async function setTopic(page, topicName) {
 // 话题（--topic）选中的那个会以 chip 形式出现在标签区，本步骤排在话题之前，且话题名本身
 // 也算"保留项"，两步都不会互相删。
 async function setTags(page, tags) {
-  if (!tags.length) { log('[9/12] 跳过标签（--tags none）'); return null; }
-  log(`[9/12] 标签: ${tags.join(' / ')}`);
+  if (!tags.length) { log('[10/13] 跳过标签（--tags none）'); return null; }
+  log(`[10/13] 标签: ${tags.join(' / ')}`);
 
   const readTags = () => page.evaluate(() => {
     const pre = document.querySelector('#tag-container .tag-pre-wrp');
@@ -1231,10 +1316,10 @@ async function setTags(page, tags) {
 // 字段全填对了，提交却静默失败）。所以提交前必须等上传任务显示「上传完成」。
 async function waitForUploadComplete(page, timeoutMin) {
   if (timeoutMin <= 0) {
-    log('[11/12] 跳过等待视频上传完成（--upload-wait 0）：上传没完成时提交会静默失败');
+    log('[12/13] 跳过等待视频上传完成（--upload-wait 0）：上传没完成时提交会静默失败');
     return;
   }
-  log(`[11/12] 等待视频上传完成（上限 ${timeoutMin} 分钟，--upload-wait 可调）…`);
+  log(`[12/13] 等待视频上传完成（上限 ${timeoutMin} 分钟，--upload-wait 可调）…`);
   const t0 = Date.now();
   let last = '';
   for (;;) {
@@ -1260,15 +1345,18 @@ async function waitForUploadComplete(page, timeoutMin) {
 }
 
 // 返回 { status: 'dry' | 'ok' | 'failed' | 'unknown', why }
-async function reportAndSubmit(page, { title, dateStr, timeStr, topic, tags = [] }, submit, shotName) {
-  const summary = await page.evaluate(() => {
+async function reportAndSubmit(page, { title, dateStr, timeStr, topic, tags = [], desc = [] }, submit, shotName) {
+  const summary = await page.evaluate((descSel) => {
     const isVis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
     const txt = (el) => (el.innerText || '').replace(/\s+/g, ' ').trim();
     const g = (sel) => { const el = document.querySelector(sel); return el ? txt(el).slice(0, 120) : null; };
+    const descEl = document.querySelector(descSel);
+    const descParas = descEl ? [...descEl.querySelectorAll('p')].map((p) => p.innerText.replace(/\u00a0/g, ' ').trim()) : null;
     return {
       title: document.querySelector('input[placeholder="请输入稿件标题"]')?.value,
       statement: document.querySelector('input[placeholder="请选择符合您视频内容的创作声明"]')?.value,
       partition: g('.video-human-type .select-item-cont'),
+      desc: descParas && !(descParas.length === 1 && descParas[0] === '') ? descParas : [],
       // 标签区里的 chip：.tag-pre-wrp 是标签输入框内的胶囊，.label-item-v2-content 是文案
       tags: [...document.querySelectorAll('#tag-container .tag-pre-wrp .label-item-v2-content')].map((e) => txt(e).trim()).filter(Boolean),
       // 参与话题最终也是以「话题标签」形式落在标签区的 .label-item-v2-content 里
@@ -1281,16 +1369,19 @@ async function reportAndSubmit(page, { title, dateStr, timeStr, topic, tags = []
         time: document.querySelector('.time-picker .date-picker-timer .date-show')?.innerText?.trim(),
       },
     };
-  });
+  }, DESC_SEL);
 
   // 话题选中的名字也以 chip 形式落在同一个 .tag-pre-wrp 里，核对时把它从标签列表里摘出来单列，
   // 否则「标签」一栏会把话题名混进去，看不出固定标签到底齐没齐。
   const rawTags = summary.tags || [];
   const tagList = topic ? rawTags.filter((t) => t !== topic) : rawTags;
   const tagMissing = tags.filter((t) => !tagList.includes(t));
+  const descParas = summary.desc || [];
+  const descSame = desc.length ? JSON.stringify(descParas) === JSON.stringify(desc) : true;
 
   log('\n═══════════ 投稿信息核对 ═══════════');
   log(`  标题    : ${summary.title}`);
+  log(`  简介    : ${descParas.length ? `${descParas.length} 行 / ${descParas.join('').length} 字` : '(空)'}${descSame ? '  ✓' : '  ← 与固定文案不一致'}`);
   log(`  创作声明: ${summary.statement}`);
   log(`  分区    : ${summary.partition}`);
   log(`  标签    : ${tagList.length ? tagList.join(' / ') : '(空)'}${tagMissing.length ? `  ← 缺 ${tagMissing.join('、')}` : '  ✓'}`);
@@ -1305,12 +1396,12 @@ async function reportAndSubmit(page, { title, dateStr, timeStr, topic, tags = []
   log('═══════════════════════════════════\n');
 
   if (!submit) {
-    log(`[12/12] 演练完成 —— 未提交。确认无误后加 --submit 重新运行。`);
+    log(`[13/13] 演练完成 —— 未提交。确认无误后加 --submit 重新运行。`);
     log(`      提示：当前页面已填好，可直接点「立即投稿」；或关闭页面重跑脚本。`);
     return { status: 'dry' };
   }
 
-  log('[12/12] 提交…');
+  log('[13/13] 提交…');
   const btn = page.locator('.submit-add:has-text("立即投稿"), .submit-container .submit-add').first();
   await btn.scrollIntoViewIfNeeded().catch(() => {});
   const urlBefore = page.url();
@@ -1374,16 +1465,28 @@ if (ATTACH_ONLY) {
   process.exit(0);
 }
 
-// 只改标签：连上浏览器，对已打开的那张投稿页（草稿）执行标签整理，不碰视频和表单其他字段。
-// 用途：投稿流程跑完（或中断）后单独补/改标签，不必重传几百 MB 视频。
-if (TAGS_ONLY) {
+// 连上浏览器后，对「已经打开的那张投稿页」做一件事（不退稿、不重传视频）。
+// 投稿流程跑完或中断后单独补/改某个字段时用，省掉重传几百 MB。
+async function onOpenUploadPage(fn) {
   const { context } = await attach();
   const pages = context.pages().filter((p) => /member\.bilibili\.com\/platform\/upload/.test(p.url()));
   if (!pages.length) die('没有已打开的投稿页（先跑一次投稿，或手动打开创作中心投稿页再试）');
   const page = pages[pages.length - 1];
   await page.bringToFront().catch(() => {});
-  const final = await setTags(page, TAGS);
+  return fn(page);
+}
+
+// 只改标签：整理固定标签组，不碰视频和表单其他字段
+if (TAGS_ONLY) {
+  const final = await onOpenUploadPage((page) => setTags(page, TAGS));
   log(`\n--tags-only：${final === null ? '已跳过标签' : `标签处理完毕，当前标签 ${final.join(' / ') || '(空)'}`}；未提交、未改动其他字段。`);
+  process.exit(0);
+}
+
+// 只改简介：重填固定文案，不碰视频和表单其他字段
+if (DESC_ONLY) {
+  const final = await onOpenUploadPage((page) => setDescription(page, DESC_LINES));
+  log(`\n--desc-only：${final === null ? '已跳过简介' : `简介已处理（${final.length} 行）`}；未提交、未改动其他字段。`);
   process.exit(0);
 }
 
@@ -1393,6 +1496,7 @@ async function runOne(context, assets, { useNewTab }) {
   const shot = BATCH_SPEC ? `submit_result_${assets.dirName}.png` : 'submit_result.png';
   await setVideoFile(page, assets.videoPath, { expectEmpty: useNewTab });
   await setTitle(page, assets.title);
+  await setDescription(page, DESC_LINES); // 固定简介文案；--desc 可覆盖
   await setCover(page, assets.coverPath);
   await setStatement(page);
   await setPartition(page, PARTITION);
@@ -1401,7 +1505,7 @@ async function runOne(context, assets, { useNewTab }) {
   await setTopic(page, TOPIC); // 可选，未传 --topic 则跳过
   await waitForUploadComplete(page, UPLOAD_WAIT_MIN);
   const outcome = await reportAndSubmit(
-    page, { title: assets.title, dateStr: assets.publishDate, timeStr: TIME, topic: TOPIC, tags: TAGS }, SUBMIT, shot,
+    page, { title: assets.title, dateStr: assets.publishDate, timeStr: TIME, topic: TOPIC, tags: TAGS, desc: DESC_LINES }, SUBMIT, shot,
   );
   return { page, outcome };
 }
