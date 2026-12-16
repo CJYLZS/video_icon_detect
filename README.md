@@ -78,7 +78,7 @@ video_icon_detect/
 | `clip-batch` | 批量剪辑多个视频 |
 | `clip-extract` | 从集锦 manifest 中提取特定片段的帧 (用于补充训练样本) |
 
-`clip` / `clip-batch` 默认在主剪辑完成后，对输出目录中的同名主成片执行 JEV 候选封面扫描；扫描结果写入 `<stem>/cover_candidates/`，仅作为人工挑选素材。JEV 服务未启动时提示并跳过，不影响剪辑。可用 `--no-cover-candidates` 关闭；`--cover-fps`、`--jev-url`、`--jev-model` 可调整采样和服务。标题生成、网页 ChatGPT 封面美化及投稿仍须手动单独触发。人工从 `cover_candidates/` 选一张放到视频同级目录并命名为 `封面.jpg`，然后可用 `node scripts/pipeline.mjs` 执行组合流水线。扫描与发布细节见 [候选封面说明](docs/cover-candidates.md) 和 [发布流水线说明](docs/publishing.md)。
+`clip` / `clip-batch` 默认在主剪辑完成后，对输出目录中的同名主成片执行 JEV 候选封面扫描；扫描结果写入 `<stem>/cover_candidates/`，仅作为人工挑选素材。JEV 服务未启动时提示并跳过，不影响剪辑。可用 `--no-cover-candidates` 关闭；`--cover-fps`、`--cover-coarse-fps`、`--cover-coarse-thresh`、`--cover-refine-window`、`--cover-thresh`、`--jev-url`、`--jev-model` 可调整采样与服务。标题生成、网页 ChatGPT 封面美化及投稿仍须手动单独触发。人工从 `cover_candidates/` 选一张放到视频同级目录并命名为 `封面.jpg`，然后可用 `node scripts/pipeline.mjs` 执行组合流水线。扫描与发布细节见 [候选封面说明](docs/cover-candidates.md) 和 [发布流水线说明](docs/publishing.md)。
 
 标题命名由工作区技能 `bilibili-title-cover`（`.dsh/skills/bilibili-title-cover/SKILL.md`）负责，标题类型、禁用表达与播放量资料在 `docs/titles/`、`docs/analytics/`，索引见 [文档索引](docs/README.md)。每期标题按该期已选定的 `封面.jpg` 从 `docs/titles/基础标题库.md` 挑一句，查重后加 `N杀！` 前缀与集数写入 `标题.txt`。库不够用时扩库：`python scripts/titles/gen_library.py --type T01`（单类型 3 轮 × 5 条）或 `python scripts/titles/gen_titles.py`（五型各 5 条），两者都只发提示词正文、不依赖任何素材，产物只进库，审核通过的句子用 `python scripts/titles/add_titles.py` 入库；调用会收费，先 `--dry-run` 看请求。素材与定稿 `标题.txt` 不在本仓库，位于 `F:\video_edit\final_backup\<年.月>\<MMDD>\`；`node scripts/update_history.mjs` 用于把 B 站稿件管理里的真实标题回写进 `docs/titles/历史标题.md`。
 

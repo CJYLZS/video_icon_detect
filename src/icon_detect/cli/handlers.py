@@ -541,15 +541,23 @@ def _run_cover_candidates_stage(args: argparse.Namespace, vo: VideoOutput) -> di
         print("[候选封面] 按 --no-cover-candidates 跳过")
         return {"status": "skipped", "reason": "disabled"}
     from icon_detect.cover_candidates.scanner import (
+        DEFAULT_COARSE_FPS,
+        DEFAULT_COARSE_THRESHOLD,
+        DEFAULT_COVER_FPS,
         DEFAULT_COVER_THRESHOLD,
         DEFAULT_JEV_MODEL,
         DEFAULT_JEV_URL,
+        DEFAULT_REFINE_WINDOW_SEC,
         scan_candidates,
     )
     try:
         result = scan_candidates(
-            vo.clip, output_dir=vo.root, fps=getattr(args, "cover_fps", 10.0),
+            vo.clip, output_dir=vo.root, fps=getattr(args, "cover_fps", DEFAULT_COVER_FPS),
             threshold=getattr(args, "cover_thresh", DEFAULT_COVER_THRESHOLD),
+            coarse_fps=getattr(args, "cover_coarse_fps", DEFAULT_COARSE_FPS),
+            coarse_threshold=getattr(args, "cover_coarse_thresh", DEFAULT_COARSE_THRESHOLD),
+            refine_window_sec=getattr(args, "cover_refine_window", DEFAULT_REFINE_WINDOW_SEC),
+            manifest=vo.manifest,
             url=getattr(args, "jev_url", None) or DEFAULT_JEV_URL,
             model=getattr(args, "jev_model", DEFAULT_JEV_MODEL),
             force=getattr(args, "force", False),

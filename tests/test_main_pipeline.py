@@ -624,8 +624,11 @@ class TestClipParserIntegrationFlags:
         assert args.force is False
         assert args.no_autocut is False
         assert args.no_cover_candidates is False
-        assert args.cover_fps == 10.0
+        assert args.cover_fps == 20.0
         assert args.cover_thresh == 0.6
+        assert args.cover_coarse_fps == 5.0
+        assert args.cover_coarse_thresh == 0.45
+        assert args.cover_refine_window == 0.20
         assert args.jev_model == "jev-d1-3B"
         assert args.output is None  # 由 handler 解析为 output/clips/<stem>/
 
@@ -643,11 +646,16 @@ class TestClipParserIntegrationFlags:
         args = build_parser().parse_args([
             "clip-batch", "--input-dir", "in", "--output-dir", "out", "--fps", "10",
             "--no-cover-candidates", "--cover-fps", "5", "--cover-thresh", "0.55",
+            "--cover-coarse-fps", "0", "--cover-coarse-thresh", "0.4",
+            "--cover-refine-window", "0.1",
             "--jev-url", "http://localhost:8000/v1/systemone",
         ])
         assert args.no_cover_candidates is True
         assert args.cover_fps == 5
         assert args.cover_thresh == 0.55
+        assert args.cover_coarse_fps == 0
+        assert args.cover_coarse_thresh == 0.4
+        assert args.cover_refine_window == 0.1
         assert args.jev_url.startswith("http://localhost")
 
 

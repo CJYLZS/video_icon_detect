@@ -22,6 +22,12 @@ from ..constants import FFMPEG
 DEFAULT_JEV_URL = "http://127.0.0.1:8000/v1/systemone"
 DEFAULT_JEV_MODEL = "jev-d1-3B"
 DEFAULT_COVER_THRESHOLD = 0.6
+DEFAULT_COVER_FPS = 20.0
+DEFAULT_COARSE_FPS = 5.0
+DEFAULT_COARSE_THRESHOLD = 0.45
+DEFAULT_REFINE_WINDOW_SEC = 0.20
+FAST_EXPORT_MAX_IMAGES = 80
+ALLOWED_INTERVAL_TOLERANCE = 0.02
 STYLE = '''总体风格（最高优先级）：重火力、强反馈、原生实战感的高光瞬间封面。必须能从单帧图像本身看出明确、正在发生的战斗动作；游戏 HUD、击杀/得分文字、击倒图标或“命中敌人”提示不能单独作为战斗证据。
 
 判定为“是”必须满足：
@@ -32,6 +38,125 @@ STYLE = '''总体风格（最高优先级）：重火力、强反馈、原生实
 
 以下情况一律判定为“否”：只有黑烟/灰烟而没有黄色或白色高亮火焰；只有烟雾轨迹或残烟；只有远景载具/直升机飞行和命中提示；只有风景、移动、瞄准或战斗结果 HUD；载具/直升机虽然正在移动但看不见清晰攻击特效；航拍视角中只有载具、烟雾和命中/淘汰文字而没有局部可辨的火焰、枪口火焰、曳光或撞击火花；尤其是直升机/飞机周围只有黑烟时，必须判定为否，即使画面出现命中或淘汰得分；无法在单帧确认核心主体和实际攻击结果。'''
 QUESTION = '这是一张视频候选截图，没有参考图。' + STYLE + '\n' + '请严格按照以上硬性条件判断这张截图是否值得作为高光瞬间封面候选。先逐条核对“必须满足”和“一律否决”；任何一条否决条件命中都必须回答否。不要因为画面好看、构图完整、分数高、出现载具或 HUD 提示而放宽标准。只回答是否符合。'
+
+
+def _in_allowed(sample_time: float, intervals: list[tuple[float, float]] | None) -> bool:
+    """A frame is allowed when no interval filter exists or it lies inside one."""
+    return intervals is None or any(
+        start - ALLOWED_INTERVAL_TOLERANCE <= sample_time <= end + ALLOWED_INTERVAL_TOLERANCE
+        for start, end in intervals
+    )
+
+
+def _in_windows(sample_time: float, windows: list[tuple[float, float]]) -> bool:
+    return any(start - 1e-9 <= sample_time <= end + 1e-9 for start, end in windows)
+
+
+def _merge_intervals(intervals: list[tuple[float, float]], *, gap: float) -> list[tuple[float, float]]:
+    """Sort and merge intervals whose distance is no larger than ``gap``."""
+    ordered = sorted((float(start), float(end)) for start, end in intervals if end > start)
+    merged: list[list[float]] = []
+    for start, end in ordered:
+        if merged and start <= merged[-1][1] + gap:
+            if end > merged[-1][1]:
+                merged[-1][1] = end
+        else:
+            merged.append([start, end])
+    return [(start, end) for start, end in merged]
+
+
+def _same_missile_source(
+    first: tuple[float, float, float, float],
+    second: tuple[float, float, float, float],
+) -> bool:
+    """Two missile segments are copies when their source intervals overlap > 50% of the shorter one."""
+    first_start, first_end = first[0], first[1]
+    second_start, second_end = second[0], second[1]
+    shorter = min(first_end - first_start, second_end - second_start)
+    if shorter <= 0:
+        return False
+    overlap = max(0.0, min(first_end, second_end) - max(first_start, second_start))
+    return overlap > 0.5 * shorter
+
+
+def extract_scan_intervals(manifest: Path | None) -> list[tuple[float, float]] | None:
+    """Extract focused output-time intervals: knockdown plus source-deduplicated missiles.
+
+    Returns None when no usable manifest/segments/intervals exist, which means scanning
+    the whole video. Missile duplicates come from the prefix copy; each group keeps the
+    copy with the longest output duration.
+    """
+    if manifest is None:
+        return None
+    try:
+        data = json.loads(Path(manifest).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    segments = data.get("segments")
+    if not isinstance(segments, list) or not segments:
+        return None
+
+    intervals: list[tuple[float, float]] = []
+    missiles: list[tuple[float, float, float, float, float]] = []
+    for segment in segments:
+        if not isinstance(segment, dict):
+            continue
+        kind = segment.get("type")
+        if kind == "knockdown":
+            try:
+                output = segment["output"]
+                start = float(output["start_sec"])
+                end = float(output["end_sec"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            intervals.append((start, end))
+        elif kind == "missile":
+            try:
+                source = segment["source"]
+                output = segment["output"]
+                src_start = float(source["start_sec"])
+                src_end = float(source["end_sec"])
+                out_start = float(output["start_sec"])
+                out_end = float(output["end_sec"])
+                duration = float(output["duration_sec"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            missiles.append((src_start, src_end, out_start, out_end, duration))
+
+    if missiles:
+        parent = list(range(len(missiles)))
+
+        def find(item: int) -> int:
+            while parent[item] != item:
+                parent[item] = parent[parent[item]]
+                item = parent[item]
+            return item
+
+        def union(left: int, right: int) -> None:
+            left_root, right_root = find(left), find(right)
+            if left_root != right_root:
+                parent[right_root] = left_root
+
+        for i, first in enumerate(missiles):
+            for j in range(i + 1, len(missiles)):
+                if _same_missile_source(first, missiles[j]):
+                    union(i, j)
+
+        groups: dict[int, list[tuple[float, float, float, float, float]]] = {}
+        for index, missile in enumerate(missiles):
+            groups.setdefault(find(index), []).append(missile)
+        for group in groups.values():
+            winner = max(group, key=lambda item: item[4])
+            intervals.append((winner[2], winner[3]))
+
+    valid = [(start, end) for start, end in intervals if end > start]
+    merged = _merge_intervals(valid, gap=0.05)
+    if not merged:
+        return None
+    return [(round(start, 3), round(end, 3)) for start, end in merged]
+
 
 def service_available(url: str, timeout: float = 1.5) -> bool:
     """Check the local System One endpoint without requiring a model request."""
@@ -115,22 +240,103 @@ def candidates_cached(directory: Path, config: dict) -> bool:
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
-def scan_candidates(video: Path, *, output_dir: Path, fps: float = 10.0,
-                    threshold: float = DEFAULT_COVER_THRESHOLD, workers: int = 2,
-                    timeout: float = 180.0, retries: int = 2, url: str = DEFAULT_JEV_URL,
-                    model: str = DEFAULT_JEV_MODEL, ffmpeg: Path = FFMPEG, force: bool = False) -> dict:
+def _export_yes_frames(
+    records: list[dict],
+    *,
+    video: Path,
+    stage: Path,
+    fps: float,
+    width: int,
+    ffmpeg: Path,
+    script_path: Path,
+) -> None:
+    """Export original-resolution yes frames, using fast seek for small candidate sets."""
+    if not records:
+        return
+    if len(records) <= FAST_EXPORT_MAX_IMAGES:
+        def export_one(record: dict) -> None:
+            name = _cover_filename(record, width)
+            out_path = stage / name
+            command = [str(ffmpeg), "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                       "-ss", f"{record['sample_time']:.4f}", "-i", str(video),
+                       "-frames:v", "1", "-q:v", "2", str(out_path)]
+            exported = subprocess.run(command, capture_output=True)
+            if exported.returncode != 0 or not out_path.is_file():
+                detail = exported.stderr.decode(errors="replace")[-2000:] or "未生成文件"
+                raise RuntimeError(f"FFmpeg 导出候选帧失败 (index={record['index']}): {detail}")
+            record["cover_file"] = name
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            list(executor.map(export_one, records))
+        return
+
+    ordered = sorted(records, key=lambda record: (record["index"], record["sample_time"]))
+    selection = _selection_expression([record["index"] for record in ordered])
+    script_path.write_text(f"fps={fps},select={selection}", encoding="utf-8")
+    command = [str(ffmpeg), "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(video),
+               "-map", "0:v:0", "-an", "-filter_script:v", str(script_path), "-fps_mode", "vfr",
+               "-q:v", "2", str(stage / "export_%06d.jpg")]
+    exported = subprocess.run(command, capture_output=True)
+    if exported.returncode:
+        raise RuntimeError("FFmpeg 导出候选帧失败: " + exported.stderr.decode(errors="replace")[-2000:])
+    images = sorted(stage.glob("export_*.jpg"))
+    if len(images) != len(ordered):
+        raise RuntimeError(f"导出帧数不匹配: {len(images)} != {len(ordered)}")
+    for record, source in zip(ordered, images):
+        name = _cover_filename(record, width)
+        source.replace(stage / name)
+        record["cover_file"] = name
+
+
+def scan_candidates(
+    video: Path,
+    *,
+    output_dir: Path,
+    fps: float = DEFAULT_COVER_FPS,
+    threshold: float = DEFAULT_COVER_THRESHOLD,
+    coarse_fps: float | None = DEFAULT_COARSE_FPS,
+    coarse_threshold: float = DEFAULT_COARSE_THRESHOLD,
+    refine_window_sec: float = DEFAULT_REFINE_WINDOW_SEC,
+    manifest: Path | None = None,
+    workers: int = 2,
+    timeout: float = 180.0,
+    retries: int = 2,
+    url: str = DEFAULT_JEV_URL,
+    model: str = DEFAULT_JEV_MODEL,
+    ffmpeg: Path = FFMPEG,
+    force: bool = False,
+) -> dict:
     """Scan one explicit (same-stem main) clip; publish output atomically on full success."""
     if not video.is_file():
         return {"status": "skipped", "reason": f"找不到扫描视频: {video}"}
     fps = float(fps)
     threshold = float(threshold)
+    coarse_threshold = float(coarse_threshold)
+    refine_window_sec = float(refine_window_sec)
     if not math.isfinite(threshold) or not 0.0 <= threshold <= 1.0:
         raise ValueError("threshold 必须位于 0~1 之间")
+    if not math.isfinite(coarse_threshold) or not 0.0 <= coarse_threshold <= 1.0:
+        raise ValueError("coarse_threshold 必须位于 0~1 之间")
+    if not math.isfinite(refine_window_sec) or refine_window_sec < 0:
+        raise ValueError("refine_window_sec 必须为非负有限数")
     if not math.isfinite(fps) or fps <= 0 or workers < 1 or not math.isfinite(timeout) or timeout <= 0 or retries < 0:
         raise ValueError("fps/timeout/workers/retries 配置无效")
+    if coarse_fps is None or coarse_fps == 0:
+        effective_coarse_fps = 0.0
+    else:
+        coarse_fps = float(coarse_fps)
+        if not math.isfinite(coarse_fps) or coarse_fps < 0:
+            raise ValueError("coarse_fps 必须为有限正数或 0")
+        effective_coarse_fps = coarse_fps if coarse_fps < fps else 0.0
+
+    intervals = extract_scan_intervals(manifest)
+    scan_intervals = [[start, end] for start, end in intervals] if intervals is not None else None
     stat = video.stat()
-    config = {"version": 6, "video": str(video.resolve()), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
-              "fps": fps, "threshold": threshold, "model": model, "url": url, "state": "这是一张视频候选截图，没有参考图。", "question": QUESTION,
+    config = {"version": 7, "video": str(video.resolve()), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
+              "fps": fps, "threshold": threshold, "coarse_fps": effective_coarse_fps,
+              "coarse_threshold": coarse_threshold, "refine_window_sec": refine_window_sec,
+              "scan_intervals": scan_intervals, "model": model, "url": url,
+              "state": "这是一张视频候选截图，没有参考图。", "question": QUESTION,
               "sampling": "ffmpeg fps filter; sample_time is output-grid time"}
     published = output_dir / "cover_candidates"
     if not force and candidates_cached(published, config):
@@ -176,15 +382,20 @@ def scan_candidates(video: Path, *, output_dir: Path, fps: float = 10.0,
                         results[record["index"]] = record
                 except (ValueError, KeyError):
                     pass
-        command = [str(ffmpeg), "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(video),
-                   "-map", "0:v:0", "-an", "-vf", f"fps={fps},scale=512:-2:flags=lanczos",
-                   "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "4", "-"]
         print(f"[候选封面] {video.name}: JEV={model}, fps={fps:g}, 已缓存判定={len(results)}")
-        pending = set()
-        count = 0
-        with checkpoint.open("a", encoding="utf-8") as log, tempfile.TemporaryFile() as error_log, ThreadPoolExecutor(max_workers=workers) as pool:
-            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=error_log)
-            def collect(done):
+
+        def stream_command(rate: float) -> list[str]:
+            return [str(ffmpeg), "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(video),
+                    "-map", "0:v:0", "-an", "-vf", f"fps={rate},scale=512:-2:flags=lanczos",
+                    "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "4", "-"]
+
+        coarse_indices: set[int] = set()
+        refine_indices: set[int] = set()
+        single_indices: set[int] = set()
+        with checkpoint.open("a", encoding="utf-8") as log, ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = set()
+
+            def collect(done) -> None:
                 for future in done:
                     record = future.result()
                     results[record["index"]] = record
@@ -194,33 +405,104 @@ def scan_candidates(video: Path, *, output_dir: Path, fps: float = 10.0,
                         print(f"[候选封面] 已判断 {len(results)} 帧", flush=True)
                     if "error" in record:
                         print(f"[候选封面] 帧 {record['index']} 请求失败，保留断点，下次重试")
-            try:
-                for index, raw in enumerate(_iter_jpegs(process.stdout)):
-                    count = index + 1
-                    if index in results:
-                        continue
-                    pending.add(pool.submit(_ask, index, _encode(raw), url=url, model=model, fps=fps,
-                                            threshold=threshold, timeout=timeout, retries=retries))
-                    if len(pending) >= workers * 4:
-                        done, pending = wait(pending, return_when=FIRST_COMPLETED)
-                        collect(done)
-                if pending:
-                    done, _ = wait(pending)
-                    collect(done)
-                rc = process.wait()
-                if rc:
-                    error_log.seek(0)
-                    raise RuntimeError("FFmpeg 抽帧失败: " + error_log.read().decode(errors="replace")[-2000:])
-            finally:
-                process.stdout.close()
-                if process.poll() is None:
-                    process.kill()
-                    process.wait()
-        if not count or len(results) < count or any("p_yes" not in results.get(i, {}) for i in range(count)):
-            raise RuntimeError("扫描不完整或 JEV 请求失败；断点已保留，重跑将继续")
-        for index in range(count):
-            results[index]["predicted"] = "yes" if results[index]["p_yes"] >= threshold else "no"
-        yes = [results[index] for index in range(count) if results[index]["predicted"] == "yes"]
+
+            def run_stream(rate: float, make_target, target_set: set[int]) -> None:
+                nonlocal pending
+                with tempfile.TemporaryFile() as error_log:
+                    process = subprocess.Popen(stream_command(rate), stdout=subprocess.PIPE, stderr=error_log)
+                    try:
+                        for position, raw in enumerate(_iter_jpegs(process.stdout)):
+                            fine_index = make_target(position)
+                            if fine_index is None:
+                                continue
+                            target_set.add(fine_index)
+                            if fine_index in results:
+                                continue
+                            pending.add(pool.submit(_ask, fine_index, _encode(raw), url=url, model=model,
+                                                    fps=fps, threshold=threshold, timeout=timeout, retries=retries))
+                            if len(pending) >= workers * 4:
+                                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                                collect(done)
+                        if pending:
+                            done, _ = wait(pending)
+                            collect(done)
+                            pending = set()
+                        rc = process.wait()
+                        if rc:
+                            error_log.seek(0)
+                            raise RuntimeError("FFmpeg 抽帧失败: " + error_log.read().decode(errors="replace")[-2000:])
+                    finally:
+                        process.stdout.close()
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait()
+
+            if effective_coarse_fps <= 0:
+                def single_target(position: int) -> int | None:
+                    sample_time = position / fps
+                    return position if _in_allowed(sample_time, intervals) else None
+
+                run_stream(fps, single_target, single_indices)
+                if not single_indices or any("p_yes" not in results.get(i, {}) for i in single_indices):
+                    raise RuntimeError("扫描不完整或 JEV 请求失败；断点已保留，重跑将继续")
+                evaluated = sorted(single_indices)
+                coarse_frames = 0
+                refine_frames = 0
+            else:
+                ratio = fps / effective_coarse_fps
+                nearest = round(ratio)
+                if abs(ratio - nearest) < 1e-6:
+                    stride = int(nearest)
+
+                    def coarse_target(position: int) -> int | None:
+                        fine_index = position * stride
+                        return fine_index if _in_allowed(fine_index / fps, intervals) else None
+
+                    coarse_rate = effective_coarse_fps
+                else:
+                    step = max(1, int(round(ratio)))
+
+                    def coarse_target(position: int) -> int | None:
+                        if position % step != 0:
+                            return None
+                        return position if _in_allowed(position / fps, intervals) else None
+
+                    coarse_rate = fps
+
+                run_stream(coarse_rate, coarse_target, coarse_indices)
+                if any("p_yes" not in results.get(i, {}) for i in coarse_indices):
+                    raise RuntimeError("扫描不完整或 JEV 请求失败；断点已保留，重跑将继续")
+
+                windows: list[tuple[float, float]] = []
+                for index in sorted(coarse_indices):
+                    record = results[index]
+                    if record.get("p_yes", -1.0) >= coarse_threshold:
+                        hit_time = index / fps
+                        windows.append((max(0.0, hit_time - refine_window_sec), hit_time + refine_window_sec))
+                windows = _merge_intervals(windows, gap=0.02)
+                if windows:
+                    def refine_target(position: int) -> int | None:
+                        if position in coarse_indices:
+                            return None
+                        sample_time = position / fps
+                        if not _in_windows(sample_time, windows):
+                            return None
+                        return position if _in_allowed(sample_time, intervals) else None
+
+                    run_stream(fps, refine_target, refine_indices)
+                if any("p_yes" not in results.get(i, {}) for i in coarse_indices | refine_indices):
+                    raise RuntimeError("扫描不完整或 JEV 请求失败；断点已保留，重跑将继续")
+                evaluated = sorted(coarse_indices | refine_indices)
+                if not evaluated:
+                    raise RuntimeError("扫描不完整或 JEV 请求失败；断点已保留，重跑将继续")
+                coarse_frames = len(coarse_indices)
+                refine_frames = len(refine_indices)
+
+        for index in evaluated:
+            record = results[index]
+            record["sample_time"] = index / fps
+            record["predicted"] = "yes" if record["p_yes"] >= threshold else "no"
+        yes = [results[index] for index in evaluated if results[index]["predicted"] == "yes"]
         # 置信度排名：文件名首字段，保证按名称升序排序时高置信度在前。
         width = _rank_width(len(yes))
         for rank, record in enumerate(sorted(yes, key=lambda r: (-r["p_yes"], r["sample_time"], r["index"])), start=1):
@@ -232,28 +514,18 @@ def scan_candidates(video: Path, *, output_dir: Path, fps: float = 10.0,
             shutil.rmtree(stage)
         stage.mkdir()
         if yes:
-            script = work / "select.ffscript"
-            selection = _selection_expression([record["index"] for record in yes])
-            script.write_text(f"fps={fps},select={selection}", encoding="utf-8")
-            cmd = [str(ffmpeg), "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(video),
-                   "-map", "0:v:0", "-an", "-filter_script:v", str(script), "-fps_mode", "vfr",
-                   "-q:v", "2", str(stage / "export_%06d.jpg")]
-            exported = subprocess.run(cmd, capture_output=True)
-            if exported.returncode:
-                raise RuntimeError("FFmpeg 导出候选帧失败: " + exported.stderr.decode(errors="replace")[-2000:])
-            images = sorted(stage.glob("export_*.jpg"))
-            if len(images) != len(yes):
-                raise RuntimeError(f"导出帧数不匹配: {len(images)} != {len(yes)}")
-            for record, source in zip(yes, images):
-                name = _cover_filename(record, width)
-                source.replace(stage / name)
-                record["cover_file"] = name
+            _export_yes_frames(yes, video=video, stage=stage, fps=fps, width=width, ffmpeg=ffmpeg,
+                               script_path=work / "select.ffscript")
         summary = {"source_video": str(video), "fps": fps, "model": model, "workers": workers,
-                   "frames": count, "yes_count": len(yes), "no_count": count-len(yes), "threshold": threshold,
-                   "yes_times": [r["sample_time"] for r in yes], "seconds": time.perf_counter()-started,
-                   "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "config": config}
+                   "frames": len(evaluated), "yes_count": len(yes), "no_count": len(evaluated) - len(yes),
+                   "threshold": threshold, "yes_times": [r["sample_time"] for r in yes],
+                   "seconds": time.perf_counter() - started,
+                   "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "config": config,
+                   "coarse_frames": coarse_frames, "refine_frames": refine_frames,
+                   "coarse_fps": effective_coarse_fps, "coarse_threshold": coarse_threshold,
+                   "refine_window_sec": refine_window_sec, "scan_intervals": scan_intervals}
         _save_json(stage / "scan_summary.json", summary)
-        _save_json(stage / "scan_results.json", [results[i] for i in range(count)])
+        _save_json(stage / "scan_results.json", [results[i] for i in evaluated])
         _save_json(stage / "yes_results.json", yes)
         backup = None
         if published.exists():
@@ -265,7 +537,7 @@ def scan_candidates(video: Path, *, output_dir: Path, fps: float = 10.0,
             if backup is not None:
                 backup.rename(published)
             raise
-        return {"status": "processed", "frames": count, "yes_count": len(yes), "output": str(published)}
+        return {"status": "processed", "frames": len(evaluated), "yes_count": len(yes), "output": str(published)}
     finally:
         lock.unlink(missing_ok=True)
 

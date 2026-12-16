@@ -17,7 +17,13 @@ from icon_detect.constants import (
     OUTPUT_DIR,
     ROI_CHECK_DIR,
 )
-from icon_detect.cover_candidates.scanner import DEFAULT_COVER_THRESHOLD
+from icon_detect.cover_candidates.scanner import (
+    DEFAULT_COARSE_FPS,
+    DEFAULT_COARSE_THRESHOLD,
+    DEFAULT_COVER_FPS,
+    DEFAULT_COVER_THRESHOLD,
+    DEFAULT_REFINE_WINDOW_SEC,
+)
 from icon_detect.montage.beats import DEFAULT_PAD_POLICY, PAD_POLICIES
 
 
@@ -86,7 +92,30 @@ def _add_clip_common_args(parser: argparse.ArgumentParser) -> None:
         "--no-cover-candidates", action="store_true",
         help="跳过默认开启的 JEV 候选封面扫描",
     )
-    parser.add_argument("--cover-fps", type=float, default=10.0, help="候选封面扫描采样率（默认 10fps）")
+    parser.add_argument(
+        "--cover-fps",
+        type=float,
+        default=DEFAULT_COVER_FPS,
+        help="候选封面精密扫描采样率（默认 20fps）",
+    )
+    parser.add_argument(
+        "--cover-coarse-fps",
+        type=float,
+        default=DEFAULT_COARSE_FPS,
+        help="候选封面粗扫采样率，传 0 关闭两级精捞直接按 --cover-fps 单轮扫描（默认 5fps）",
+    )
+    parser.add_argument(
+        "--cover-coarse-thresh",
+        type=float,
+        default=DEFAULT_COARSE_THRESHOLD,
+        help="粗扫触发高密精捞的 noul 概率阈值（默认 0.45）",
+    )
+    parser.add_argument(
+        "--cover-refine-window",
+        type=float,
+        default=DEFAULT_REFINE_WINDOW_SEC,
+        help="粗扫命中点前后高密精捞扩展半径秒数（默认 0.20s）",
+    )
     parser.add_argument(
         "--cover-thresh",
         type=float,
