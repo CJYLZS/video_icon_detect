@@ -17,8 +17,8 @@
  *   6. 可选：加参与话题（--topic 精确话题名）
  *   7. 等视频上传完成，再停在「立即投稿」前 —— 默认不提交，加 --submit 才点
  *
- * 封面优先用 chatgpt_cover.mjs 的美化产物（<uuid>.png / 封面_chatgpt.png，取最新的一张），
- * 都没有才回退原始截图 封面.png。
+ * 封面优先用美化产物（封面_polished.png / 封面_chatgpt.png / <uuid>.png，取最新的一张），
+ * 都没有才回退 封面.jpg / 封面.png。
  *
  * 素材目录既可写 4 位日期目录名（相对工作区根目录），也可写绝对/相对路径，
  * 素材留在剪辑盘上时直接指过去即可，不必往工作目录拷一份或建链接。
@@ -239,16 +239,16 @@ function loadTarget(dir, rootName) {
   const title = readFileSync(titleFile, 'utf8').trim();
   if (!title) fail('标题.txt 为空');
 
-  // 封面：ChatGPT 美化产物优先；没有美化产物时才用人工挑选的 封面.jpg，
-  // 最后回退原始截图 封面.png。
+  // 封面：美化产物（封面_polished.png / 封面_chatgpt.png / UUID PNG）优先；没有时用选定原图 封面.jpg，
+  // 最后回退 封面.png。
   // 同一档多张时取 mtime 最新的一张。
   let coverPath = null;
-  let coverKind = null; // polished = 已美化（chatgpt 产物）；raw = 只有原始截图
+  let coverKind = null; // polished = 已美化（AGY / ChatGPT 产物）；raw = 仅原图
   {
     const files = readdirSync(dir);
     const UUID_PNG = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.png$/i;
     const manual = files.filter((f) => f === '封面.jpg');
-    const polished = files.filter((f) => UUID_PNG.test(f) || f === '封面_chatgpt.png');
+    const polished = files.filter((f) => f === '封面_polished.png' || f === '封面_chatgpt.png' || UUID_PNG.test(f));
     const pool = polished.length ? polished : (manual.length ? manual : files.filter((f) => f === '封面.png'));
     if (pool.length) {
       const newest = pool

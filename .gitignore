@@ -81,6 +81,7 @@ datasets/
 *.onnx
 *.weights
 
-# 捆绑工具（体积大，不入库）；封面复核脚本作为源码入库
+# 捆绑工具（体积大，不入库）；封面复核与美化脚本作为源码入库
 tools/*
 !tools/cover_review.py
+!tools/cover_polish.py

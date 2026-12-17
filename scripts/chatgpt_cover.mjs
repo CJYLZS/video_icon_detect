@@ -1081,7 +1081,8 @@ function resolveTargets(opts) {
       const img = ['封面.jpg', '封面.png'].map((f) => path.join(dir, f)).find((f) => fs.existsSync(f));
       if (!img) { skipped.push(`${name}（没有 封面.jpg 或 封面.png）`); continue; }
       const out = opts.out ? opts.out : path.join(dir, nameFor());
-      if (opts.skipExisting && fs.existsSync(out)) { skipped.push(`${name}（已有 ${path.basename(out)}）`); continue; }
+      const existing = [out, ...(opts.out ? [] : [path.join(dir, '封面_polished.png')])].find((f) => fs.existsSync(f));
+      if (opts.skipExisting && existing) { skipped.push(`${name}（已有 ${path.basename(existing)}）`); continue; }
       targets.push({ dir, name, image: img, out });
     }
     log('根目录', root);

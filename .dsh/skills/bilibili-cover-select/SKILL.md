@@ -10,7 +10,7 @@ whenToUse: 挑选封面时协调者先用 cover_review.py schedule 生成每周�
 
 本技能负责“排波调度 → 动作簇总览 → 双向邻日查重 → 入围簇逐帧放大 → 原图核对与保存 → 用户审查”。**手动触发，不接入 clip / clip-batch，不自动美化、投稿或改标题。**
 
-完整生产顺序为：`clip` / `clip-batch` → **选封面（`bilibili-cover-select`）** → **定标题（`bilibili-title-cover`）** → `pipeline.mjs`（美化与投稿）。选封面不依赖、不读取 `标题.txt`，直接回报封面主体标签供后续定题。仅当用户明确声明“已有标题不改，按现有标题换封面”且同级存在 `标题.txt` 时，才把已有标题作为可选软参考（构图质量相当时优先不与标题冲突，不为迁就标题选次优图，也不压过导弹封面日规则）。
+完整生产顺序为：`clip` / `clip-batch` → **选封面（`bilibili-cover-select`）** → **定标题（`bilibili-title-cover`）** → **美化封面（`bilibili-cover-polish` 或 `pipeline.mjs`）** → **投稿（`pipeline.mjs`）**。选封面不依赖、不读取 `标题.txt`，直接回报封面主体标签供后续定题。仅当用户明确声明“已有标题不改，按现有标题换封面”且同级存在 `标题.txt` 时，才把已有标题作为可选软参考（构图质量相当时优先不与标题冲突，不为迁就标题选次优图，也不压过导弹封面日规则）。
 
 路径相对工作区根目录，不相对技能目录。当前仓库为 `D:\code\video_icon_detect`；素材通常在 `F:\video_edit\final_backup\<YYYY.MM>\<MMDD>\`（或 `<YYYY.M>`），不复制进仓库。
 
@@ -51,9 +51,9 @@ whenToUse: 挑选封面时协调者先用 cover_review.py schedule 生成每周�
 - 唯一需要停下等用户的情况：目录里已有封面（工具拒绝覆盖且不得绕过）、候选为空/坏图/排名歧义、导弹日飞行窗口内无候选、或存在**非同批计划内**的前两天真实历史断档（`missing_external_recent`）且协调者未预先授权跳过。其余一律自行判断后落盘。
 - 协调者要读的只有文本：`schedule` JSON、`review.json`、`index.json`、`shortlist.json`、终端 JSON、文件大小与哈希。图片文件即使就在手边也不打开。
 
-## 选图审美、排雷与 ChatGPT 美化适配标准
+## 选图审美、排雷与 4:3 美化适配标准
 
-下游 `scripts/chatgpt_cover.mjs` 会执行**去操作按键 + 增强艺术/爆炸/冲击感 + 不加文字**，并在出图后**按 4:3 居中裁剪**（2360×1640 裁成 4:3 时左右各切约 3.7%）。选图必须优先挑构图骨架扎实、美化上限高的原帧：
+下游封面美化（`bilibili-cover-polish` 或兜底 `scripts/chatgpt_cover.mjs`）会执行**去操作按键 + AAA 级光影/爆炸/冲击感重绘 + 不加文字**，并在落盘后**按 4:3 居中裁剪**（2360×1640 裁成 4:3 时左右各切约 3.7%）。选图必须优先挑构图骨架扎实、美化上限高的原帧：
 
 ### 正分维度（按权重从高到低）
 1. **主体完整与 4:3 安全区**：核心主角（武装直升机、坦克、巡航导弹弹体、近景持枪人物）轮廓清晰完整、一眼可辨；主角与主炸点优先落在画面**中央 85% 区域**，不紧贴左右或顶部边缘以免被 4:3 裁剪切掉头尾。
@@ -126,8 +126,8 @@ whenToUse: 挑选封面时协调者先用 cover_review.py schedule 生成每周�
 
 工具不提供覆盖开关，替换靠「先移走、再重选」，全程不删除、不覆盖任何原文件：
 
-1. 把该目录的 `封面.jpg` / `封面.jpeg` / `封面.png` 与美化产物 `封面_chatgpt.png`、`封面_chatgpt_raw.png`、UUID 命名 PNG **移动**到 `F:\video_edit\final_backup\.cover_backup\<YYYY.MM>\<MMDD>\`（不存在就新建）。
-2. 美化产物必须一起移走：`pipeline.mjs` 的 `polishedCover()` 与 `bili_upload.mjs` 的封面池对 `封面_chatgpt.png` / UUID PNG 的优先级都高于 `封面.jpg`，留着会继续复用旧美化图。
+1. 把该目录的 `封面.jpg` / `封面.jpeg` / `封面.png` 与美化产物 `封面_polished.png`、`封面_chatgpt.png`、`封面_chatgpt_raw.png`、UUID 命名 PNG **移动**到 `F:\video_edit\final_backup\.cover_backup\<YYYY.MM>\<MMDD>\`（不存在就新建）。
+2. 美化产物必须一起移走：`pipeline.mjs` 的 `polishedCover()` 与 `bili_upload.mjs` 的封面池对 `封面_polished.png` / `封面_chatgpt.png` / UUID PNG 的优先级都高于 `封面.jpg`，留着会继续复用旧美化图。
 3. 目录里没有 `封面*` 之后，再派子 agent 按常规流程 `select`（`history.jpg` 会自动同时对照 `D-2/D-1` 与 `D+1/D+2`，避免与前后两天撞图）。
 4. 协调者核对新 `封面.jpg` 的 SHA256，并确认目录里没有旧 `封面*` 残留；`cover_candidates\`、视频、清单、`战局统计.txt` 一律不动。
 
@@ -159,7 +159,7 @@ blockers: <需要用户决定的事，没有写 none>
 ## 协调者的复核与交付
 
 1. **只核对文本与哈希**：`dest` 存在、文件大小与 `dimensions` 与回报一致，`sha256` 用 `Get-FileHash -Algorithm SHA256 <dest>` 复算后逐字比对。不一致时如实报告该期状态，不自行打开图判断，也不重审已落盘的画面。
-2. **展示不读图**：回复里用 Markdown 图片嵌入绝对路径，例如 `![0201 封面](<F:\video_edit\final_backup\2027.02\0201\封面.jpg>)`，并给出可打开的完整路径。嵌入由界面渲染，协调者不需要也不得先读该文件。
+2. **展示不读图**：回复里用正斜杠 `file:///` Markdown 图片嵌入绝对路径，例如 `![0201 封面](file:///F:/video_edit/final_backup/2027.02/0201/封面.jpg)`，并给出可打开的完整路径。嵌入由界面渲染，协调者不需要也不得先读该文件。
 3. **汇报内容**：每期一行（日期、定稿排名/簇号/时间/概率、封面主体标签、一两条理由、与邻日差异），末尾统一列出路径与哈希一致的说明。汇报是交付不是逐期审批请求。
 4. **待确认项原样转达**：已有封面、外部真实历史缺失、候选为空、导弹日窗口无候选、排名歧义不由协调者拍板；这些期标为 blocked，其余继续推进。
 5. **追问同类视觉问题**（“再看另一张”“这两张对比一下”“换成更近的炸点”）同样派子 agent，窄范围只给指定 2–3 张或指定动作簇；协调者仍然不读图。

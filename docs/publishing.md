@@ -1,10 +1,11 @@
 # 封面生成与 B 站投稿流水线
 
-本仓库已迁移旧仓库的三个手动发布工具：
+封面美化与 B 站投稿工具组：
 
-- `scripts/chatgpt_cover.mjs`：使用 ChatGPT 网页版生成美化封面，支持登录态复用、多账号额度轮换、断点续跑。
+- `tools/cover_polish.py`（配合工作区技能 `.dsh/skills/bilibili-cover-polish/SKILL.md`）：使用 AGY 内置生图（串行单并发、通用 v5 规范、支持 503 断点续跑）扫描待美化目录，校对分辨率并按 4:3 居中裁切原子落盘为 `封面_polished.png`，同时生成前后对比拼图。
+- `scripts/chatgpt_cover.mjs`：使用 ChatGPT 网页版生成美化封面（浏览器兜底通道，支持登录态复用、多账号额度轮换、断点续跑）。
 - `scripts/bili_upload.mjs`：使用独立 Edge profile 打开 B 站投稿页，填写标题、封面、分区、声明和定时发布时间。
-- `scripts/pipeline.mjs`：组合「补封面 → 投稿」两个阶段；默认只校验素材，不会真正投稿。
+- `scripts/pipeline.mjs`：组合「补封面 → 投稿」两个阶段；目录已存在 `封面_polished.png` / `封面_chatgpt.png` / UUID PNG 时自动跳过阶段 1，默认只校验素材，不会真正投稿。
 
 ## 依赖
 
@@ -34,11 +35,26 @@ Copy-Item config\cg_profiles.example.json cg_profiles.json
 
 发布工具读取优先级为：
 
-1. ChatGPT 生成的 `封面_chatgpt.png` 或 UUID PNG（同档多张取 mtime 最新的一张）；
-2. 同级目录的人工定稿 `封面.jpg`；
+1. 美化产物 `封面_polished.png`、ChatGPT 生成的 `封面_chatgpt.png` 或 UUID PNG（同档多张取 mtime 最新的一张）；
+2. 同级目录的选定原图 `封面.jpg`；
 3. 原始 `封面.png`（仅使用 `--allow-raw-cover` 时允许作为投稿兜底）。
 
 视频使用同级的 `<目录名>_bgm.mp4`，标题使用同级的 `标题.txt`。
+
+## AGY 自动美化封面（`tools/cover_polish.py`）
+
+推荐配合 `bilibili-cover-polish` 技能串行生成 4:3 美化封面 `封面_polished.png`（跳过浏览器 ChatGPT 阶段），常用辅助命令：
+
+```powershell
+# 扫描待美化目录（自动跳过已有 封面_polished.png / 封面_chatgpt.png / UUID PNG 的目录）
+.venv\Scripts\python.exe tools\cover_polish.py scan "F:\video_edit\final_backup\2027.02" --dates 0201-0210
+
+# 校验尺寸与 4:3 居中裁切，原子落盘为 封面_polished.png
+.venv\Scripts\python.exe tools\cover_polish.py finalize "F:\video_edit\final_backup\2027.02\0201" --source "<generated_image>"
+
+# 生成并排对比拼图（原图 vs 美化图）
+.venv\Scripts\python.exe tools\cover_polish.py compare "F:\video_edit\final_backup\2027.02" --dates 0201-0210
+```
 
 ## 使用流水线
 
@@ -82,7 +98,7 @@ node scripts/pipeline.mjs --root "F:\video_edit\final_backup\2026.10" --dirs 101
 
 - 标签区里已有的标签，凡是不在这组里的先删掉（B 站自动填的 `BGM` `音乐` `记录` 就属于这一类），再补齐缺的；
   重跑同一条命令是幂等的，不会越加越多。
-- 标签排在「参与话题」之前执行；话题名本身也在保留项里。话题选中的 chip 落在同一个
+- 标签先于「参与话题」执行；话题名本身也在保留项里。话题选中的 chip 落在同一个
   `.tag-pre-wrp` 里，**顺序不能倒**：先选话题再整理标签，会把刚选中的话题当成多余标签删掉。
 - 单个标签加不上只告警不中断投稿（视频已经传了几百 MB，为一条标签重来不划算），
   投稿前的「投稿信息核对」会列出实际标签并标出缺哪个，草稿里手动补即可。

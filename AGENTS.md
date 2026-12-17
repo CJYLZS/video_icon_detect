@@ -77,6 +77,7 @@ video_icon_detect/
 │       └── preview.py               # ROI preview export (cropped + binarized debug images)
 ├── tools/                           # Standalone utility scripts (add src/ to sys.path)
 │   ├── classify_dir.py
+│   ├── cover_polish.py              # AGY 封面美化扫描 / 4:3 校验落盘 / 前后对比拼图
 │   ├── cover_review.py              # 封面候选总览拼图/入围放大/安全保存（入选源）
 │   ├── profile_infer.py
 │   └── visualize_thresholds.py
@@ -108,7 +109,10 @@ video_icon_detect/
 │   ├── cover-candidates.md          # JEV 候选封面扫描
 │   ├── titles/                      # 标题类型库 / 基础标题库 / 反向标题库 / 历史标题
 │   └── analytics/                   # 播放量分析 + reports/
-├── .dsh/skills/bilibili-title-cover/SKILL.md   # 标题命名技能（工作区技能）
+├── .dsh/skills/
+│   ├── bilibili-cover-polish/SKILL.md   # AGY 封面美化技能（工作区技能）
+│   ├── bilibili-cover-select/SKILL.md   # 封面选取与每周导弹封面调度技能（工作区技能）
+│   └── bilibili-title-cover/SKILL.md    # 标题命名技能（工作区技能）
 └── template/                        # Template & classifier resources
     ├── knockdown_bin.png / knockdown_gray.png / knockdown_color.jpg
     ├── knockdown_meta.json

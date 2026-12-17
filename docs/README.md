@@ -35,7 +35,7 @@
 
 ## 发布与封面
 
-- [发布流水线说明](publishing.md)：ChatGPT 美化封面 + B 站投稿（`node scripts/pipeline.mjs`）
+- [发布流水线说明](publishing.md)：AGY 封面美化（`bilibili-cover-polish` + `tools/cover_polish.py`）、ChatGPT 网页兜底美化与 B 站投稿（`node scripts/pipeline.mjs`）
 - [候选封面说明](cover-candidates.md)：`clip` / `clip-batch` 的 JEV 候选扫描
 - [封面选取工具与用法](cover-selection.md)：`bilibili-cover-select` 技能配套的总览拼图、前两天对照、入围放大与安全保存原图（`tools/cover_review.py`）
 

@@ -3,7 +3,7 @@
  * pipeline.mjs —— 一条命令跑完「补封面 → 投稿」的流水线
  *
  * 两个阶段，各自独立的浏览器 session，绝不共用调试端口：
- *   阶段1 封面：目录里没有美化封面（封面_chatgpt.png / <uuid>.png）时，调 chatgpt_cover.mjs 生成。
+ *   阶段1 封面：目录里没有美化封面（封面_polished.png / 封面_chatgpt.png / <uuid>.png）时，调 chatgpt_cover.mjs 生成。
  *               它用 cg_profiles.json 里的账号和端口。
  *   阶段2 上传：调 bili_upload.mjs 投稿，用 B 站自动化专用 profile，默认端口 9235（--bili-port 可改）。
  *   两个工具都按「端口占用者」认自己的浏览器（msedge + 自己的 --user-data-dir / --profile-directory）：
@@ -128,12 +128,12 @@ function runNode(script, argv, { quiet = false } = {}) {
   });
 }
 
-// ChatGPT 阶段只检查美化产物；人工定稿的 封面.jpg 已由 bili_upload 识别，无需再次生成
+// 检查已存在的美化产物（AGY 封面_polished.png、ChatGPT 封面_chatgpt.png 或 UUID PNG），取最新的一张
 const UUID_PNG = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.png$/i;
 const polishedCover = (dir) => {
   try {
     const files = readdirSync(dir);
-    const polished = files.filter((n) => UUID_PNG.test(n) || n === '封面_chatgpt.png');
+    const polished = files.filter((n) => n === '封面_polished.png' || n === '封面_chatgpt.png' || UUID_PNG.test(n));
     const f = polished
       .map((name) => ({ name, mtime: statSync(path.join(dir, name)).mtimeMs }))
       .sort((a, b) => b.mtime - a.mtime)[0]?.name;
@@ -215,7 +215,7 @@ if (PLAN) {
     if (i.taken) log(`      跳过：该日期已有稿件（${i.hit.stateDesc}：${String(i.hit.title).slice(0, 30)}）`);
   }
   for (const s of plan.skipped) log(`  - ${s.name}  跳过：${s.why}`);
-  if (stuck.length) log(`  ! ${stuck.map((i) => i.dirName).join(' ')} 没有可用原始封面（封面.png），无法生成美化封面（用 --allow-raw-cover 可硬投）`);
+  if (stuck.length) log(`  ! ${stuck.map((i) => i.dirName).join(' ')} 没有可用原始封面（封面.jpg / 封面.png），无法生成美化封面（用 --allow-raw-cover 可硬投）`);
   if (needCover.length && !UPLOAD_ONLY) log(`\n阶段1 要生成封面 ${needCover.length} 个：${needCover.map((i) => i.dirName).join(' ')}`);
   else log('\n阶段1 没有要生成的封面');
   log(`阶段2 要投稿 ${uploadDirs.length} 个：${uploadDirs.join(' ') || '(无)'}`);
