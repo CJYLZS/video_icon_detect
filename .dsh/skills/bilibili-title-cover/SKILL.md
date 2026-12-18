@@ -84,10 +84,11 @@ whenToUse: 给 B 站和平精英大战场集锦定标题：不读视频画面，
 
 日常发片直接从 [基础标题库](../../../docs/titles/基础标题库.md) 挑选并循环复用；**仅当某类确实出现缺口时**才补句，不做无休止扩库：
 
-- **提示词库**：`scripts/titles/prompt_lib.md`（单类型，`python scripts/titles/gen_library.py --type T01`）与 `scripts/titles/prompt_all.md`（多风格，`python scripts/titles/gen_titles.py`）。
-- **调用规则**：模型出句不依赖任何素材，只发提示词正文与一行输出格式后缀；支持 `--ban "词1  词2"` 屏蔽近期用腻的词。调用产生费用，开跑前先用 `--dry-run` 给用户确认，批准后再跑真接口；默认不做模型初筛，候选原样由用户逐条把关。
-- **入库工具**：只有用户逐条通过、且满足三条底线的句子才用 `python scripts/titles/add_titles.py --type <Txx> --titles "句1|句2"` 写入 `基础标题库.md`（按类型顺序建节、归一化去重、硬截断超过 24 字的长句）。
-- **用户否决记录**：被用户明确否决的典型毛病归类记入 [反向标题库](../../../docs/titles/反向标题库.md)；仅因“近期刚用过”撤回的句子不进反向库。
+- **提示词库**：`scripts/titles/prompt_lib.md`（单类型，`python scripts/titles/gen_library.py --type T01`）与 `scripts/titles/prompt_all.md`（多风格，`python scripts/titles/gen_titles.py`），或由主脑按缺口与高频封面主体直接撰写候选。
+- **调用规则**：脚本调用产生费用，开跑前先用 `--dry-run` 给用户确认，批准后再跑真接口；支持 `--ban "词1  词2"` 屏蔽近期用腻的词。
+- **独立盲审打分（入库前置）**：新生成的候选不直接入库，先派发**无创作上下文的独立子 agent**（继承主脑模型，绝不派发给 DSH 或低阶轻量模型）按 [标题评测基准](../../../docs/titles/标题评测基准.md) 与 [反向标题库](../../../docs/titles/反向标题库.md) 逐条挑刺打分。仅总分 `≥ 21/25` 且五项单科全部 `≥ 4` 的条目进入拟入库列表，交由用户最终确认。
+- **入库工具**：只有通过盲审且用户逐条批准的句子才用 `python scripts/titles/add_titles.py --type <Txx> --titles "句1|句2"` 写入 `基础标题库.md`（按类型顺序建节、归一化去重、硬截断超过 24 字的长句）。
+- **用户否决记录**：被用户明确否决的典型毛病归类记入 [反向标题库](../../../docs/titles/反向标题库.md) 或补充到 [标题评测基准](../../../docs/titles/标题评测基准.md) 校准锚点；仅因“近期刚用过”撤回的句子不进反向库。
 
 ---
 
@@ -97,6 +98,7 @@ whenToUse: 给 B 站和平精英大战场集锦定标题：不读视频画面，
 
 - `docs/titles/基础标题库.md`：每期标题的唯一精品母句池（按类型分节，只存短句）。
 - `docs/titles/反向标题库.md`：六类明确禁用的文案硬伤与反例。
+- `docs/titles/标题评测基准.md`：独立盲审子 agent 的打分维度、校准锚点与入库门槛。
 - `docs/titles/标题类型库.md`：全号类型号（`T01`–`T20`）定义与历史样本，供 `title_types.py` 与 `add_titles.py` 读取。
 - `docs/titles/历史标题.md`：已发布、定时与本地定稿历史表。
 - `scripts/titles/gen_library.py` / `gen_titles.py` / `add_titles.py`：按需补句与入库脚本。
